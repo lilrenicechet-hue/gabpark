@@ -5758,7 +5758,11 @@ const resolveQuality = (pref) => {
 const Map3DView = (props) => {
   const [pref, setPref] = useState(() => loadJSON('gabpark_quality', 'auto'));
   const quality = resolveQuality(pref);
-  const choose = (p) => { saveJSON('gabpark_quality', p); if (p === 'auto') saveJSON('gabpark_quality_cap', null); setPref(p); };
+  const choose = (p) => {
+    saveJSON('gabpark_quality', p); if (p === 'auto') saveJSON('gabpark_quality_cap', null); setPref(p);
+    const q = resolveQuality(p);
+    if (props.notify) props.notify(`Desempenho do mapa: ${p === 'auto' ? `Automático (${ParkingScene.QUALITY[q]})` : ParkingScene.QUALITY[p]}.`, 'success');
+  };
   const onSlow = (info) => {
     if (pref !== 'auto') return;
     const i = QUALITY_ORDER.indexOf(info.quality);
@@ -5871,7 +5875,7 @@ const Map3DInner = ({ spots, environment, isAnonymized, flyRequest, actions, not
   }, [flyRequest]);
   useEffect(() => {
     const onKey = (e) => {
-      if (e.key === 'Escape') { setFullscreen(false); if (engineRef.current && mode === 'build') { engineRef.current.select(null); engineRef.current.setMultiSelection([]); setMultiMode(false); } }
+      if (e.key === 'Escape') { setTimeOpen(false); setPerfOpen(false); setFullscreen(false); if (engineRef.current && mode === 'build') { engineRef.current.select(null); engineRef.current.setMultiSelection([]); setMultiMode(false); } }
       const typing = /^(INPUT|TEXTAREA|SELECT)$/.test((e.target && e.target.tagName) || '');
       if (!typing && mode === 'build' && (e.key === 'Delete' || e.key === 'Backspace') && multiRef.current.length) { e.preventDefault(); actionsRef.current.deleteSpots(multiRef.current); }
     };
@@ -5998,13 +6002,26 @@ const Map3DInner = ({ spots, environment, isAnonymized, flyRequest, actions, not
             <button onClick={() => engineRef.current && engineRef.current.view('iso')} className="px-2.5 py-2 rounded-lg text-xs font-black text-slate-600 hover:bg-slate-100">3D</button>
             <button onClick={() => engineRef.current && engineRef.current.view('wide')} title="Ver o entorno de longe" className="px-2.5 py-2 rounded-lg text-xs font-black text-slate-600 hover:bg-slate-100">Entorno</button>
             <button onClick={() => engineRef.current && engineRef.current.view('reset')} title="Enquadrar o pátio" className="p-2 rounded-lg text-slate-600 hover:bg-slate-100"><Icon name="refresh" className="w-4 h-4" /></button>
-            <div className="relative">
-              <button onClick={() => setTimeOpen(!timeOpen)} aria-expanded={timeOpen} title="Hora do dia no mapa" className={`px-2.5 py-2 rounded-lg text-xs font-black flex items-center gap-1.5 tabular-nums ${timeOpen ? 'bg-slate-800 text-white' : 'text-slate-600 hover:bg-slate-100'}`}>
-                <Icon name={shownHour >= 6.2 && shownHour < 18.6 ? 'sun' : 'moon'} className="w-4 h-4" />{fmtHour(shownHour)}
-              </button>
-              {timeOpen && (
-                <div className="fixed left-3 right-3 top-32 sm:absolute sm:left-auto sm:right-0 sm:top-11 sm:w-72 bg-white rounded-2xl shadow-2xl border border-slate-200 p-4 z-30 text-slate-700">
-                  <div className="flex items-center justify-between">
+            <button onClick={() => { setTimeOpen(!timeOpen); setPerfOpen(false); }} aria-expanded={timeOpen} title="Hora do dia no mapa" className={`px-2.5 py-2 rounded-lg text-xs font-black flex items-center gap-1.5 tabular-nums shrink-0 ${timeOpen ? 'bg-slate-800 text-white' : 'text-slate-600 hover:bg-slate-100'}`}>
+              <Icon name={shownHour >= 6.2 && shownHour < 18.6 ? 'sun' : 'moon'} className="w-4 h-4" />{fmtHour(shownHour)}
+            </button>
+            <button id="perf-btn" onClick={() => { setPerfOpen(!perfOpen); setTimeOpen(false); }} aria-expanded={perfOpen} title="Desempenho do mapa" className={`px-2.5 py-2 rounded-lg text-xs font-black flex items-center gap-1.5 shrink-0 ${perfOpen ? 'bg-slate-800 text-white' : 'text-slate-600 hover:bg-slate-100'}`}>
+              <Icon name="bolt" className="w-4 h-4" />{ParkingScene.QUALITY[quality]}
+            </button>
+            <button onClick={() => setFullscreen(!fullscreen)} title={fullscreen ? 'Sair da tela cheia (Esc)' : 'Tela cheia'} className="p-2 rounded-lg text-slate-600 hover:bg-slate-100"><Icon name={fullscreen ? 'shrink' : 'expand'} className="w-4 h-4" /></button>
+          </div>
+        </div>
+        <div className="w-full hidden sm:flex">
+          <div className={`max-w-xl text-white text-[11px] md:text-xs font-bold px-3.5 py-2 rounded-xl shadow-lg ${mode === 'block' ? 'bg-rose-600/90' : mode === 'build' ? 'bg-amber-600/90' : 'bg-slate-900/75'}`}>{hint}</div>
+        </div>
+      </div>
+
+      {/* Painéis da barra (fora dela, para não serem cortados) */}
+      {(timeOpen || perfOpen) && <div className="absolute inset-0 z-[35]" onClick={() => { setTimeOpen(false); setPerfOpen(false); }} aria-hidden="true"></div>}
+      {timeOpen && (
+        <div id="time-panel" role="dialog" aria-label="Hora do dia" className="absolute z-40 right-3 left-3 sm:left-auto top-44 sm:top-16 sm:w-72 bg-white rounded-2xl shadow-2xl border border-slate-200 p-4 text-slate-700 fade-in">
+          <button onClick={() => setTimeOpen(false)} aria-label="Fechar" className="absolute top-2.5 right-2.5 p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700"><Icon name="close" className="w-4 h-4" strokeWidth={2.5} /></button>
+                  <div className="flex items-center justify-between pr-8">
                     <span className="text-sm font-black text-slate-800">Hora do dia</span>
                     <span className="text-lg font-black tabular-nums text-[#0f2a4a]">{fmtHour(shownHour)}</span>
                   </div>
@@ -6020,15 +6037,11 @@ const Map3DInner = ({ spots, environment, isAnonymized, flyRequest, actions, not
                     Acompanhar a hora real
                   </label>
                   <p className="text-[11px] text-slate-500 mt-2">À noite, postes e janelas dos prédios acendem. Só muda a aparência deste computador.</p>
-                </div>
-              )}
-            </div>
-            <div className="relative">
-              <button id="perf-btn" onClick={() => setPerfOpen(!perfOpen)} aria-expanded={perfOpen} title="Desempenho do mapa" className={`px-2.5 py-2 rounded-lg text-xs font-black flex items-center gap-1.5 ${perfOpen ? 'bg-slate-800 text-white' : 'text-slate-600 hover:bg-slate-100'}`}>
-                <Icon name="bolt" className="w-4 h-4" />{ParkingScene.QUALITY[quality]}
-              </button>
-              {perfOpen && (
-                <div id="perf-panel" className="fixed left-3 right-3 top-32 sm:absolute sm:left-auto sm:right-0 sm:top-11 sm:w-80 max-h-[70vh] overflow-y-auto bg-white rounded-2xl shadow-2xl border border-slate-200 p-4 z-30 text-slate-700">
+        </div>
+      )}
+      {perfOpen && (
+        <div id="perf-panel" role="dialog" aria-label="Desempenho do mapa" className="absolute z-40 right-3 left-3 sm:left-auto top-44 sm:top-16 sm:w-80 max-h-[70vh] overflow-y-auto bg-white rounded-2xl shadow-2xl border border-slate-200 p-4 text-slate-700 fade-in">
+          <button onClick={() => setPerfOpen(false)} aria-label="Fechar" className="absolute top-2.5 right-2.5 p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700"><Icon name="close" className="w-4 h-4" strokeWidth={2.5} /></button>
                   <p className="text-sm font-black text-slate-800">Desempenho do mapa</p>
                   <div className="mt-3 space-y-1.5">
                     {['auto', ...QUALITY_ORDER].map((q) => (
@@ -6041,16 +6054,8 @@ const Map3DInner = ({ spots, environment, isAnonymized, flyRequest, actions, not
                   </div>
                   {perf && <p className="text-[11px] text-slate-500 font-bold mt-3 tabular-nums">{perf.fps ? `${perf.fps} quadros/s em movimento · ` : 'Parado: o mapa só redesenha quando algo muda · '}{perf.calls} desenhos por quadro</p>}
                   <p className="text-[11px] text-slate-400 mt-1">Vale só para este computador.</p>
-                </div>
-              )}
-            </div>
-            <button onClick={() => setFullscreen(!fullscreen)} title={fullscreen ? 'Sair da tela cheia (Esc)' : 'Tela cheia'} className="p-2 rounded-lg text-slate-600 hover:bg-slate-100"><Icon name={fullscreen ? 'shrink' : 'expand'} className="w-4 h-4" /></button>
-          </div>
         </div>
-        <div className="w-full hidden sm:flex">
-          <div className={`max-w-xl text-white text-[11px] md:text-xs font-bold px-3.5 py-2 rounded-xl shadow-lg ${mode === 'block' ? 'bg-rose-600/90' : mode === 'build' ? 'bg-amber-600/90' : 'bg-slate-900/75'}`}>{hint}</div>
-        </div>
-      </div>
+      )}
 
       {/* Tooltip */}
       {hoverSpot && hover && (
