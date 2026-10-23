@@ -6556,22 +6556,15 @@ const LoginScreen = ({ cloudUrl, orgao, localNeedsSetup, onLogin, onCreateLocalA
   };
 
   const firstRun = !cloudUrl && localNeedsSetup;
-  const shownOrgao = (remote && remote.orgao) || orgao;
 
   return (
     <div className="h-full overflow-y-auto bg-white">
       <div className="min-h-full grid lg:grid-cols-[1.15fr_1fr]">
-        <section className="login-brand relative overflow-hidden text-white px-8 py-10 md:px-14 md:py-14 flex flex-col justify-between gap-10">
-          <GabLogo size={64} dark subtitle={shownOrgao} />
-          <div className="relative max-w-md">
-            <h1 className="gp-word text-4xl md:text-5xl leading-[1.05] text-white" style={{ textWrap: 'balance' }}>Cada vaga oficial no lugar certo.</h1>
-            <p className="mt-5 text-slate-300 text-base leading-relaxed max-w-sm">Entradas, saídas e reservas do pátio em tempo real, com mapa 3D e histórico guardado na planilha do órgão.</p>
+        <section className="login-brand relative overflow-hidden text-white px-8 py-12 md:py-16 flex items-center justify-center">
+          <div id="login-brand-mark" className="flex flex-col items-center text-center gap-5">
+            <GabMark size={112} />
+            <h1 className="gp-word text-5xl md:text-6xl leading-none text-white">GAB<span className="text-emerald-400">Park</span></h1>
           </div>
-          <dl className="relative grid grid-cols-3 gap-4 max-w-md text-sm">
-            {[['Mapa 3D', 'do pátio'], ['Perfis', 'de acesso'], ['Auditoria', 'na planilha']].map(([a, b]) => (
-              <div key={a} className="border-t border-white/15 pt-3"><dt className="font-black text-white">{a}</dt><dd className="text-slate-400 text-xs mt-0.5">{b}</dd></div>
-            ))}
-          </dl>
         </section>
 
         <section className="flex items-center justify-center px-5 py-10 md:px-10">
@@ -6583,16 +6576,11 @@ const LoginScreen = ({ cloudUrl, orgao, localNeedsSetup, onLogin, onCreateLocalA
 
             {notice && <div className="bg-amber-50 border border-amber-200 text-amber-800 text-sm font-bold rounded-xl px-4 py-3">{notice}</div>}
 
-            <div className={`rounded-xl border px-4 py-3 text-xs font-bold flex items-center gap-3 ${remote && remote.state === 'error' ? 'bg-rose-50 border-rose-200 text-rose-700' : 'bg-slate-50 border-slate-200 text-slate-600'}`}>
-              <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${!cloudUrl ? 'bg-slate-400' : !remote || remote.state === 'loading' ? 'bg-amber-400 animate-pulse' : remote.state === 'ok' ? 'bg-emerald-500' : 'bg-rose-500'}`}></span>
-              <span className="flex-1 min-w-0">
-                {!cloudUrl ? 'Modo local: os dados ficam só neste navegador.'
-                  : !remote || remote.state === 'loading' ? 'Verificando a planilha…'
-                    : remote.state === 'ok' ? <>Planilha <span className="text-slate-900">{remote.name}</span></>
-                      : remote.state === 'setup' ? `A planilha "${remote.name}" ainda não foi configurada.` : remote.msg}
-              </span>
-              <button type="button" onClick={() => setConnOpen(true)} className="text-blue-700 hover:underline shrink-0">{cloudUrl ? 'Alterar' : 'Conectar planilha'}</button>
-            </div>
+            {remote && (remote.state === 'error' || remote.state === 'setup') && (
+              <div className="bg-rose-50 border border-rose-200 text-rose-700 text-sm font-bold rounded-xl px-4 py-3">
+                {remote.state === 'setup' ? 'O sistema ainda não foi configurado. Fale com o administrador.' : 'Sem conexão com o servidor agora. Confira a internet e tente novamente.'}
+              </div>
+            )}
             <InstallAppButton variant="login" notify={notify} />
 
             {firstRun && <Field label="Seu nome"><input id="l-name" value={form.name} onChange={set('name')} required className={inputCls} placeholder="Ex.: Ana Ribeiro" autoComplete="name" /></Field>}
@@ -6605,12 +6593,13 @@ const LoginScreen = ({ cloudUrl, orgao, localNeedsSetup, onLogin, onCreateLocalA
             <button type="submit" disabled={busy} className="w-full bg-[#0f2a4a] hover:bg-[#163a63] disabled:opacity-60 text-white font-black py-3.5 rounded-xl shadow-lg text-sm uppercase tracking-wider">
               {busy ? 'Aguarde…' : firstRun ? 'Criar administrador e entrar' : 'Entrar'}
             </button>
-            {!cloudUrl && !firstRun && <p className="text-xs text-slate-500">Sem planilha conectada, só os usuários criados neste navegador conseguem entrar.</p>}
           </form>
         </section>
       </div>
       {connOpen && <ConnectionModal url={cloudUrl} notify={notify} onClose={() => setConnOpen(false)}
         onSave={(u) => { setConnOpen(false); onConnect(u); }} onDisconnect={() => { setConnOpen(false); onDisconnect(); }} />}
+      {/* acesso discreto à conexão (só para o administrador, caso o endereço do servidor mude) */}
+      <button type="button" onClick={() => setConnOpen(true)} title="Conexão" aria-label="Configurar conexão" className="fixed bottom-3 right-3 p-2 rounded-full text-slate-300 hover:text-slate-500 hover:bg-slate-100"><Icon name="cog" className="w-4 h-4" /></button>
     </div>
   );
 };
@@ -8993,7 +8982,7 @@ const Root = () => {
 
   if (!session) {
     return shell(
-      <LoginScreen cloudUrl={cloudUrl} orgao={config['sistema.orgao']} notice={notice || (pingError ? `Não foi possível falar com a planilha agora: ${pingError}` : '')} notify={notify}
+      <LoginScreen cloudUrl={cloudUrl} orgao={config['sistema.orgao']} notice={notice} notify={notify}
         localNeedsSetup={!cloudUrl && backend.needsSetup && backend.needsSetup()}
         onLogin={async (u, p) => startSession(await backend.login(u, p))}
         onCreateLocalAdmin={async (d) => startSession(await backend.createAdmin(d))}
