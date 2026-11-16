@@ -115,15 +115,21 @@
  *     arquivo inteiro. Salve (Ctrl+S).
  *  3. No topo do editor, escolha a função "configurarPlanilha" e clique em
  *     Executar. Autorize o acesso quando o Google pedir.
- *     As abas são criadas e formatadas, e é criado o usuário "admin" com uma
- *     SENHA PROVISÓRIA, mostrada no "Registro de execução" (parte de baixo
- *     do editor). No primeiro login o sistema pede uma senha nova.
+ *     As abas são criadas e formatadas, e é criado o perfil "Administrador"
+ *     (usuário admin) com a senha padrão 123456789.
  *  4. Clique em Implantar > Nova implantação > (engrenagem) App da Web.
  *        Executar como: Eu
  *        Quem pode acessar: Qualquer pessoa
  *     Copie a URL que termina em /exec.
  *  5. Na tela de login do GABPark, clique em "Conectar planilha", cole a URL
- *     e entre com o usuário admin.
+ *     selecione o perfil Administrador e digite a senha.
+ *
+ *  LOGIN POR PERFIL
+ *  - A tela de login lista os perfis ativos; a pessoa toca no próprio nome e
+ *    digita a senha. Senha padrão de todos: 123456789 (constante SENHA_PADRAO).
+ *  - Ao publicar esta versão, a senha de TODOS os usuários é redefinida para
+ *    123456789 automaticamente na primeira chamada (uma vez só). Para repetir,
+ *    use o menu GABPark > Redefinir TODAS as senhas para 123456789.
  *
  *  ATUALIZANDO ESTE CÓDIGO DEPOIS
  *  Cole a versão nova, salve, rode "configurarPlanilha" (não apaga dados) e
@@ -149,7 +155,7 @@
  *  - Perfis: Administrador (tudo), Operador (entradas, saídas, validação,
  *    reservas) e Consultor (somente leitura).
  *  - Esqueceu a senha do admin? Na planilha, use o menu
- *    GABPark > Redefinir senha de um usuário.
+ *    GABPark > Redefinir senha de um usuário (volta para 123456789).
  * ============================================================================
  */
 
@@ -383,12 +389,14 @@ function doGet(e) {
     const p = (e && e.parameter) || {};
     if ((p.action || 'ping') !== 'ping') throw new Error('Use o sistema GABPark para acessar os dados.');
     const configurada = !!SpreadsheetApp.getActive().getSheetByName(ABAS.USUARIOS);
+    if (configurada) garantirSenhaPadrao_();
     return json_({
       ok: true,
       app: 'GABPark',
       planilha: SpreadsheetApp.getActive().getName(),
       configurada: configurada,
-      orgao: configurada ? lerConfig_()['sistema.orgao'] : ''
+      orgao: configurada ? lerConfig_()['sistema.orgao'] : '',
+      perfis: configurada ? perfisDeLogin_() : []
     });
   } catch (err) {
     return json_({ ok: false, error: mensagem_(err) });
@@ -403,6 +411,7 @@ function doPost(e) {
     if (!SpreadsheetApp.getActive().getSheetByName(ABAS.USUARIOS)) {
       throw erro_('Planilha ainda não configurada. Rode a função configurarPlanilha no editor do Apps Script.', 'setup');
     }
+    if (acao === 'login') garantirSenhaPadrao_(); // antes do lock da requisição
     const escreve = ['login', 'sync', 'changePassword', 'users.save', 'users.delete', 'config.save', 'logout'].indexOf(acao) >= 0;
     if (escreve) {
       lock = LockService.getScriptLock();
@@ -565,7 +574,8 @@ function salvarUsuario_(req, admin) {
     u.salt = gerarSal_();
     u.hash = hashSenha_(String(dados.password), u.salt);
   } else if (!existente) {
-    throw erro_('Defina uma senha para o novo usuário.');
+    u.salt = gerarSal_();
+    u.hash = hashSenha_(SENHA_PADRAO, u.salt); // sem senha informada: senha padrão
   }
   gravarUsuario_(u);
   if (existente && (dados.password || !u.active || existente.role !== u.role)) encerrarSessoesDoUsuario_(u.id, req.session);
@@ -606,6 +616,59 @@ function contarAdmins_(todos) {
 
 function exigirAdmin_(u) {
   if (u.role !== 'admin') throw erro_('Apenas administradores podem fazer isso.', 'forbidden');
+}
+
+/* ---------------------------------------------------------------------------
+ *  LOGIN POR PERFIL E SENHA PADRÃO
+ * ------------------------------------------------------------------------- */
+const SENHA_PADRAO = '123456789';
+// Troque o sufixo (ex.: _V2) para redefinir todas as senhas de novo na próxima publicação.
+const CHAVE_RESET_SENHAS = 'RESET_SENHAS_123456789_V1';
+
+/** Lista pública (sem dados sensíveis) dos perfis ativos, para a tela de login. */
+function perfisDeLogin_() {
+  return lerUsuarios_()
+    .filter(function (u) { return u.active && u.username; })
+    .map(function (u) { return { username: u.username, name: u.name || u.username, role: u.role }; });
+}
+
+/** Na primeira chamada após publicar esta versão, redefine a senha de todos para SENHA_PADRAO. */
+function garantirSenhaPadrao_() {
+  const props = PropertiesService.getScriptProperties();
+  if (props.getProperty(CHAVE_RESET_SENHAS)) return;
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) return;
+  try {
+    if (props.getProperty(CHAVE_RESET_SENHAS)) return;
+    const n = redefinirTodasSenhas_('Automático (nova versão)');
+    props.setProperty(CHAVE_RESET_SENHAS, new Date().toISOString() + ' · ' + n + ' usuário(s)');
+  } finally {
+    try { lock.releaseLock(); } catch (e) { /* ok */ }
+  }
+}
+
+function redefinirTodasSenhas_(origem) {
+  const cache = CacheService.getScriptCache();
+  const todos = lerUsuarios_();
+  todos.forEach(function (u) {
+    u.salt = gerarSal_();
+    u.hash = hashSenha_(SENHA_PADRAO, u.salt);
+    u.mustChange = false;
+    gravarUsuario_(u);
+    cache.remove('falhas_' + u.username);
+  });
+  // encerra as sessões abertas: todos entram de novo com a senha nova
+  const props = PropertiesService.getScriptProperties();
+  Object.keys(props.getProperties()).forEach(function (k) { if (k.indexOf('SESS_') === 0) props.deleteProperty(k); });
+  registrarLog_('Planilha', 'Senhas redefinidas', todos.length + ' usuário(s) com a senha padrão · ' + origem);
+  return todos.length;
+}
+
+/** Menu GABPark > Redefinir TODAS as senhas (também pode ser rodada no editor). */
+function redefinirTodasAsSenhas() {
+  const n = redefinirTodasSenhas_('Menu da planilha');
+  PropertiesService.getScriptProperties().setProperty(CHAVE_RESET_SENHAS, new Date().toISOString() + ' · ' + n + ' usuário(s)');
+  avisar_('GABPark', n + ' usuário(s) agora entram com a senha ' + SENHA_PADRAO + '.');
 }
 
 function validarSenha_(senha, cfg) {
@@ -1205,13 +1268,12 @@ function configurarPlanilha() {
   const erros = procurarErros_();
   msg += erros.length ? '\n\nAtenção: ' + erros.length + ' célula(s) com erro. Rode GABPark > Verificar erros da planilha.' : '\nNenhuma célula com erro.';
   if (!lerUsuarios_().length) {
-    const senha = gerarSenhaProvisoria_();
     const sal = gerarSal_();
     gravarUsuario_({
-      id: 'u-admin', username: 'admin', name: 'Administrador', role: 'admin', active: true, mustChange: true,
-      createdAt: new Date(), lastLogin: '', salt: sal, hash: hashSenha_(senha, sal)
+      id: 'u-admin', username: 'admin', name: 'Administrador', role: 'admin', active: true, mustChange: false,
+      createdAt: new Date(), lastLogin: '', salt: sal, hash: hashSenha_(SENHA_PADRAO, sal)
     });
-    msg += '\n\nUsuário: admin\nSenha provisória: ' + senha + '\n\nO sistema pede uma senha nova no primeiro login.';
+    msg += '\n\nPerfil: Administrador (admin)\nSenha: ' + SENHA_PADRAO;
   }
   console.log(msg);
   avisar_('GABPark', msg);
@@ -2057,6 +2119,7 @@ function onOpen() {
     .addItem('Verificar erros da planilha', 'verificarErros')
     .addItem('Recriar painéis, relatórios e separadores', 'recriarPaineis')
     .addItem('Redefinir senha de um usuário', 'redefinirSenhaPeloMenu')
+    .addItem('Redefinir TODAS as senhas para 123456789', 'redefinirTodasAsSenhas')
     .addItem('Encerrar todas as sessões', 'encerrarTodasSessoes')
     .addSeparator()
     .addItem('Arquivar histórico antigo agora', 'arquivarAntigos')
@@ -2092,16 +2155,16 @@ function redefinirSenhaPeloMenu() {
   const nome = normalizarUsuario_(r.getResponseText());
   const u = lerUsuarios_().filter(function (x) { return x.username === nome; })[0];
   if (!u) { ui.alert('Usuário "' + nome + '" não encontrado.'); return; }
-  const senha = gerarSenhaProvisoria_();
+  const senha = SENHA_PADRAO;
   u.salt = gerarSal_();
   u.hash = hashSenha_(senha, u.salt);
-  u.mustChange = true;
+  u.mustChange = false;
   u.active = true;
   gravarUsuario_(u);
   encerrarSessoesDoUsuario_(u.id, null);
   CacheService.getScriptCache().remove('falhas_' + u.username);
   registrarLog_('Planilha', 'Senha redefinida', u.username);
-  ui.alert('Senha provisória de ' + u.username + ': ' + senha + '\n\nO sistema pede uma senha nova no próximo login.');
+  ui.alert('Senha de ' + u.username + ' redefinida para: ' + senha);
 }
 
 function encerrarTodasSessoes() {
@@ -4830,6 +4893,7 @@ const ICONS = {
   edit: 'M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z',
   trash: 'M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16',
   search: 'M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z',
+  chevronRight: 'M9 5l7 7-7 7',
   eye: 'M15 12a3 3 0 11-6 0 3 3 0 016 0zM2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z',
   eyeOff: 'M13.875 18.825A10.05 10.05 0 0112 19c-4.478 0-8.268-2.943-9.543-7a9.97 9.97 0 011.563-3.029m5.858.908a3 3 0 114.243 4.243M9.878 9.878l4.242 4.242M9.88 9.88l-3.29-3.29m7.532 7.532l3.29 3.29M3 3l3.59 3.59m0 0A9.953 9.953 0 0112 5c4.478 0 8.268 2.943 9.543 7a10.025 10.025 0 01-4.132 5.411m0 0L21 21',
   warn: 'M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z',
@@ -6520,12 +6584,26 @@ const LoadingScreen = ({ title, subtitle, steps = [], error, actions, orgao, ove
   );
 };
 
-const LoginScreen = ({ cloudUrl, orgao, localNeedsSetup, onLogin, onCreateLocalAdmin, onConnect, onDisconnect, notice, notify }) => {
+const LAST_PROFILE_KEY = 'gabpark_last_profile';
+const PROFILE_TONE = { admin: 'bg-[#0f2a4a] text-white', operador: 'bg-blue-600 text-white', consultor: 'bg-emerald-600 text-white' };
+const profileInitials = (p) => {
+  const parts = String(p.name || p.username || '?').trim().split(/\s+/).filter(Boolean);
+  return ((parts[0] || '?')[0] + (parts.length > 1 ? parts[parts.length - 1][0] : '')).toUpperCase();
+};
+const ProfileAvatar = ({ p, size = 'w-11 h-11 text-sm' }) => (
+  <span aria-hidden="true" className={`${size} shrink-0 rounded-full grid place-items-center font-black ${PROFILE_TONE[p.role] || 'bg-slate-500 text-white'}`}>{profileInitials(p)}</span>
+);
+
+const LoginScreen = ({ cloudUrl, orgao, localNeedsSetup, localProfiles, onLogin, onCreateLocalAdmin, onConnect, onDisconnect, notice, notify }) => {
   const [form, setForm] = useState({ username: '', password: '', name: '', confirm: '' });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [remote, setRemote] = useState(null);
   const [connOpen, setConnOpen] = useState(false);
+  const [picked, setPicked] = useState(null);      // perfil escolhido
+  const [manual, setManual] = useState(false);     // digitar o usuário (sem lista)
+  const [query, setQuery] = useState('');
+  const passRef = useRef(null);
   const set = (k) => (e) => { setForm({ ...form, [k]: e.target.value }); setError(''); };
 
   useEffect(() => {
@@ -6534,10 +6612,21 @@ const LoginScreen = ({ cloudUrl, orgao, localNeedsSetup, onLogin, onCreateLocalA
     if (!cloudUrl) return;
     setRemote({ state: 'loading' });
     cloudApi.ping(cloudUrl)
-      .then((r) => alive && setRemote({ state: r.configurada ? 'ok' : 'setup', name: r.planilha, orgao: r.orgao }))
+      .then((r) => alive && setRemote({ state: r.configurada ? 'ok' : 'setup', name: r.planilha, orgao: r.orgao, perfis: Array.isArray(r.perfis) ? r.perfis : null }))
       .catch((e) => alive && setRemote({ state: 'error', msg: describeFetchError(e) }));
     return () => { alive = false; };
   }, [cloudUrl]);
+
+  const profiles = useMemo(() => {
+    const list = cloudUrl ? (remote && remote.perfis) || [] : (localProfiles || []);
+    const order = { admin: 0, operador: 1, consultor: 2 };
+    return list.slice().sort((a, b) => (order[a.role] ?? 9) - (order[b.role] ?? 9) || String(a.name || a.username).localeCompare(String(b.name || b.username), 'pt-BR'));
+  }, [cloudUrl, remote, localProfiles]);
+
+  const lastUser = useMemo(() => { try { return localStorage.getItem(LAST_PROFILE_KEY) || ''; } catch (e) { return ''; } }, []);
+  const choose = (p) => { setPicked(p); setForm((f) => ({ ...f, username: p.username, password: '' })); setError(''); };
+  const back = () => { setPicked(null); setManual(false); setForm((f) => ({ ...f, username: '', password: '' })); setError(''); };
+  useEffect(() => { if (picked && passRef.current) passRef.current.focus(); }, [picked]);
 
   const submit = async (e) => {
     e.preventDefault();
@@ -6548,14 +6637,36 @@ const LoginScreen = ({ cloudUrl, orgao, localNeedsSetup, onLogin, onCreateLocalA
         await onCreateLocalAdmin({ username: form.username, name: form.name, password: form.password });
       } else {
         await onLogin(form.username, form.password);
+        try { localStorage.setItem(LAST_PROFILE_KEY, String(form.username).trim().toLowerCase()); } catch (e2) { /* ok */ }
       }
     } catch (err) {
-      setError(err.code === 'setup' ? 'A planilha ainda não foi configurada. Rode a função configurarPlanilha no Apps Script.' : describeFetchError(err));
+      setError(err.code === 'setup' ? 'O sistema ainda não foi configurado. Fale com o administrador.'
+        : err.code === 'login' ? 'Senha incorreta para este perfil.' : describeFetchError(err));
       setBusy(false);
     }
   };
 
   const firstRun = !cloudUrl && localNeedsSetup;
+  const loadingProfiles = !!cloudUrl && (!remote || remote.state === 'loading');
+  const noList = !loadingProfiles && profiles.length === 0;
+  const step = firstRun ? 'setup' : picked || manual || noList ? 'password' : 'pick';
+  const q = query.trim().toLowerCase();
+  const shown = q ? profiles.filter((p) => `${p.name} ${p.username} ${ROLE_LABEL[p.role] || ''}`.toLowerCase().includes(q)) : profiles;
+  const last = profiles.find((p) => p.username === lastUser);
+
+  const ProfileRow = ({ p, highlight }) => (
+    <li>
+      <button type="button" onClick={() => choose(p)} data-profile={p.username}
+        className={`w-full flex items-center gap-3 text-left px-3 py-2.5 rounded-xl border transition-colors ${highlight ? 'border-blue-300 bg-blue-50 hover:bg-blue-100' : 'border-slate-200 bg-white hover:border-blue-300 hover:bg-slate-50'}`}>
+        <ProfileAvatar p={p} />
+        <span className="min-w-0 flex-1">
+          <span className="block text-sm font-black text-slate-800 truncate">{p.name || p.username}</span>
+          <span className="block text-xs font-bold text-slate-500 truncate">{ROLE_LABEL[p.role] || p.role}{highlight ? ' · último acesso aqui' : ''}</span>
+        </span>
+        <Icon name="chevronRight" className="w-4 h-4 text-slate-400 shrink-0" />
+      </button>
+    </li>
+  );
 
   return (
     <div className="h-full overflow-y-auto bg-white">
@@ -6570,8 +6681,8 @@ const LoginScreen = ({ cloudUrl, orgao, localNeedsSetup, onLogin, onCreateLocalA
         <section className="flex items-center justify-center px-5 py-10 md:px-10">
           <form onSubmit={submit} className="w-full max-w-sm space-y-5">
             <div>
-              <h2 className="text-2xl font-black text-slate-900">{firstRun ? 'Primeiro acesso' : 'Entrar'}</h2>
-              <p className="text-sm text-slate-500 mt-1">{firstRun ? 'Crie o administrador deste computador. Ele poderá cadastrar os outros usuários.' : 'Use o usuário e a senha fornecidos pelo administrador.'}</p>
+              <h2 className="text-2xl font-black text-slate-900">{step === 'setup' ? 'Primeiro acesso' : step === 'pick' ? 'Selecione seu perfil' : 'Entrar'}</h2>
+              <p className="text-sm text-slate-500 mt-1">{step === 'setup' ? 'Crie o administrador deste computador. Ele poderá cadastrar os outros usuários.' : step === 'pick' ? 'Toque no seu nome para continuar.' : picked ? 'Digite a senha deste perfil.' : 'Use o usuário e a senha fornecidos pelo administrador.'}</p>
             </div>
 
             {notice && <div className="bg-amber-50 border border-amber-200 text-amber-800 text-sm font-bold rounded-xl px-4 py-3">{notice}</div>}
@@ -6583,16 +6694,60 @@ const LoginScreen = ({ cloudUrl, orgao, localNeedsSetup, onLogin, onCreateLocalA
             )}
             <InstallAppButton variant="login" notify={notify} />
 
-            {firstRun && <Field label="Seu nome"><input id="l-name" value={form.name} onChange={set('name')} required className={inputCls} placeholder="Ex.: Ana Ribeiro" autoComplete="name" /></Field>}
-            <Field label="Usuário"><input id="l-user" value={form.username} onChange={set('username')} required className={inputCls} placeholder={firstRun ? 'Ex.: ana.ribeiro' : 'seu.usuario'} autoComplete="username" autoCapitalize="none" spellCheck="false" autoFocus /></Field>
-            <Field label="Senha"><PasswordInput id="l-pass" name="password" value={form.password} onChange={set('password')} autoComplete={firstRun ? 'new-password' : 'current-password'} /></Field>
-            {firstRun && <Field label="Confirme a senha"><PasswordInput id="l-pass2" name="confirm" value={form.confirm} onChange={set('confirm')} autoComplete="new-password" /></Field>}
+            {step === 'pick' && loadingProfiles && (
+              <ul className="space-y-2" aria-busy="true">{[0, 1, 2].map((i) => <li key={i} className="h-[62px] rounded-xl loading-shimmer bg-slate-100"></li>)}</ul>
+            )}
+
+            {step === 'pick' && !loadingProfiles && (
+              <div id="profile-picker" className="space-y-3">
+                {profiles.length > 6 && (
+                  <div className="relative">
+                    <Icon name="search" className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input id="l-search" value={query} onChange={(e) => setQuery(e.target.value)} className={`${inputCls} pl-9`} placeholder="Buscar pelo nome" aria-label="Buscar perfil" autoComplete="off" />
+                  </div>
+                )}
+                <ul className="space-y-2 max-h-[52vh] overflow-y-auto pr-1">
+                  {!q && last && <ProfileRow p={last} highlight />}
+                  {shown.filter((p) => q || !last || p.username !== last.username).map((p) => <ProfileRow key={p.username} p={p} />)}
+                  {shown.length === 0 && <li className="text-sm font-bold text-slate-500 px-1 py-3">Nenhum perfil com esse nome.</li>}
+                </ul>
+                <button type="button" onClick={() => { setManual(true); setError(''); }} className="text-xs font-bold text-slate-400 hover:text-slate-600">Meu perfil não aparece</button>
+              </div>
+            )}
+
+            {step === 'password' && picked && (
+              <div className="flex items-center gap-3 p-3 rounded-xl border border-slate-200 bg-slate-50">
+                <ProfileAvatar p={picked} size="w-12 h-12 text-base" />
+                <div className="min-w-0 flex-1">
+                  <p id="picked-name" className="text-sm font-black text-slate-800 truncate">{picked.name || picked.username}</p>
+                  <p className="text-xs font-bold text-slate-500">{ROLE_LABEL[picked.role] || picked.role}</p>
+                </div>
+                <button type="button" onClick={back} className="text-xs font-black text-blue-700 hover:text-blue-900 px-2 py-1.5 rounded-lg hover:bg-blue-50">Trocar</button>
+              </div>
+            )}
+
+            {step === 'setup' && <Field label="Seu nome"><input id="l-name" value={form.name} onChange={set('name')} required className={inputCls} placeholder="Ex.: Ana Ribeiro" autoComplete="name" /></Field>}
+            {(step === 'setup' || (step === 'password' && !picked)) && (
+              <Field label="Usuário"><input id="l-user" value={form.username} onChange={set('username')} required className={inputCls} placeholder={firstRun ? 'Ex.: ana.ribeiro' : 'seu.usuario'} autoComplete="username" autoCapitalize="none" spellCheck="false" autoFocus /></Field>
+            )}
+            {step === 'password' && picked && <input type="hidden" name="username" autoComplete="username" value={form.username} readOnly />}
+            {step !== 'pick' && (
+              <div ref={(el) => { passRef.current = el && el.querySelector('input'); }}>
+                <Field label="Senha"><PasswordInput id="l-pass" name="password" value={form.password} onChange={set('password')} autoComplete={firstRun ? 'new-password' : 'current-password'} /></Field>
+              </div>
+            )}
+            {step === 'setup' && <Field label="Confirme a senha"><PasswordInput id="l-pass2" name="confirm" value={form.confirm} onChange={set('confirm')} autoComplete="new-password" /></Field>}
 
             {error && <p role="alert" className="text-sm font-bold text-rose-600">{error}</p>}
 
-            <button type="submit" disabled={busy} className="w-full bg-[#0f2a4a] hover:bg-[#163a63] disabled:opacity-60 text-white font-black py-3.5 rounded-xl shadow-lg text-sm uppercase tracking-wider">
-              {busy ? 'Aguarde…' : firstRun ? 'Criar administrador e entrar' : 'Entrar'}
-            </button>
+            {step !== 'pick' && (
+              <button type="submit" disabled={busy} className="w-full bg-[#0f2a4a] hover:bg-[#163a63] disabled:opacity-60 text-white font-black py-3.5 rounded-xl shadow-lg text-sm uppercase tracking-wider">
+                {busy ? 'Aguarde…' : firstRun ? 'Criar administrador e entrar' : 'Entrar'}
+              </button>
+            )}
+            {step === 'password' && manual && !picked && profiles.length > 0 && (
+              <button type="button" onClick={back} className="w-full text-xs font-bold text-slate-500 hover:text-slate-700">Voltar para a lista de perfis</button>
+            )}
           </form>
         </section>
       </div>
@@ -6877,7 +7032,7 @@ const SettingsView = ({ config, isLocal, onSave, cloud, sync, onOpenConnection, 
  * ========================================================================== */
 const UserModal = ({ user, minLength, onSave, onClose }) => {
   const isNew = !user.id;
-  const [f, setF] = useState({ username: user.username || '', name: user.name || '', role: user.role || 'operador', active: user.active !== false, mustChange: isNew ? true : !!user.mustChange, password: '' });
+  const [f, setF] = useState({ username: user.username || '', name: user.name || '', role: user.role || 'operador', active: user.active !== false, mustChange: isNew ? false : !!user.mustChange, password: isNew ? '123456789' : '' });
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const set = (k, v) => { setF({ ...f, [k]: v }); setError(''); };
@@ -8984,6 +9139,7 @@ const Root = () => {
     return shell(
       <LoginScreen cloudUrl={cloudUrl} orgao={config['sistema.orgao']} notice={notice} notify={notify}
         localNeedsSetup={!cloudUrl && backend.needsSetup && backend.needsSetup()}
+        localProfiles={cloudUrl ? null : loadJSON(LS.users, []).filter((u) => u.active !== false).map((u) => ({ username: u.username, name: u.name, role: u.role }))}
         onLogin={async (u, p) => startSession(await backend.login(u, p))}
         onCreateLocalAdmin={async (d) => startSession(await backend.createAdmin(d))}
         onConnect={changeConnection} onDisconnect={() => changeConnection('')} />
