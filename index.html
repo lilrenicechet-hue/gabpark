@@ -128,7 +128,7 @@
  *  - A tela de login lista os perfis ativos; a pessoa toca no próprio nome e
  *    digita a senha. Senha padrão de todos: 123456789 (constante SENHA_PADRAO).
  *  - Ao publicar esta versão, a senha de TODOS os usuários é redefinida para
- *    123456789 automaticamente na primeira chamada (uma vez só). Para repetir,
+ *    123456789 automaticamente no primeiro login (uma vez só). Para repetir,
  *    use o menu GABPark > Redefinir TODAS as senhas para 123456789.
  *
  *  ATUALIZANDO ESTE CÓDIGO DEPOIS
@@ -154,6 +154,10 @@
  *  - Senhas são guardadas só como hash com sal; ninguém consegue lê-las.
  *  - Perfis: Administrador (tudo), Operador (entradas, saídas, validação,
  *    reservas) e Consultor (somente leitura).
+ *  - "Esqueci minha senha": na tela de login a pessoa pede uma nova senha;
+ *    o pedido aparece para os administradores (sino de alertas e tela
+ *    Usuários), que redefinem para a senha padrão ou para outra senha.
+ *    No login seguinte o sistema obriga a criar uma senha pessoal.
  *  - Esqueceu a senha do admin? Na planilha, use o menu
  *    GABPark > Redefinir senha de um usuário (volta para 123456789).
  * ============================================================================
@@ -389,7 +393,6 @@ function doGet(e) {
     const p = (e && e.parameter) || {};
     if ((p.action || 'ping') !== 'ping') throw new Error('Use o sistema GABPark para acessar os dados.');
     const configurada = !!SpreadsheetApp.getActive().getSheetByName(ABAS.USUARIOS);
-    if (configurada) garantirSenhaPadrao_();
     return json_({
       ok: true,
       app: 'GABPark',
@@ -411,13 +414,18 @@ function doPost(e) {
     if (!SpreadsheetApp.getActive().getSheetByName(ABAS.USUARIOS)) {
       throw erro_('Planilha ainda não configurada. Rode a função configurarPlanilha no editor do Apps Script.', 'setup');
     }
-    if (acao === 'login') garantirSenhaPadrao_(); // antes do lock da requisição
-    const escreve = ['login', 'sync', 'changePassword', 'users.save', 'users.delete', 'config.save', 'logout'].indexOf(acao) >= 0;
+    if (acao === 'login') {
+      // antes do lock da requisição; uma falha aqui nunca impede o login
+      try { garantirSenhaPadrao_(); } catch (eReset) { console.error('Reset de senhas: ' + mensagem_(eReset)); }
+    }
+    const escreve = ['login', 'sync', 'changePassword', 'users.save', 'users.delete', 'users.resetPassword', 'config.save', 'logout', 'senha.pedir', 'senha.resolver'].indexOf(acao) >= 0;
     if (escreve) {
       lock = LockService.getScriptLock();
       lock.waitLock(25000);
     }
     if (acao === 'login') return json_(login_(req));
+    if (acao === 'senha.pedir') return json_(pedirSenha_(req));
+    if (acao === 'senha.status') return json_(statusPedidoSenha_(req));
 
     const usuario = sessao_(req.session);
     if (usuario.mustChange && ['me', 'logout', 'changePassword'].indexOf(acao) < 0) {
@@ -425,7 +433,7 @@ function doPost(e) {
     }
     switch (acao) {
       case 'me':
-        return json_({ ok: true, user: usuarioPublico_(usuario), config: lerConfig_(), version: versao_() });
+        return json_({ ok: true, user: usuarioPublico_(usuario), config: lerConfig_(), version: versao_(), senhas: usuario.role === 'admin' ? contarPedidosSenha_() : 0 });
       case 'logout':
         sairPresenca_(req.session);
         PropertiesService.getScriptProperties().deleteProperty('SESS_' + req.session);
@@ -433,7 +441,7 @@ function doPost(e) {
       case 'load':
         return json_(Object.assign({ ok: true }, carregarTudo_(usuario)));
       case 'version':
-        return json_({ ok: true, version: versao_(), online: presenca_(usuario, req), changes: mudancasDesde_(req.since) });
+        return json_({ ok: true, version: versao_(), online: presenca_(usuario, req), changes: mudancasDesde_(req.since), senhas: usuario.role === 'admin' ? contarPedidosSenha_() : 0 });
       case 'sync':
         return json_(sincronizar_(req, usuario));
       case 'changePassword':
@@ -447,6 +455,15 @@ function doPost(e) {
       case 'users.delete':
         exigirAdmin_(usuario);
         return json_(excluirUsuario_(req, usuario));
+      case 'users.resetPassword':
+        exigirAdmin_(usuario);
+        return json_(redefinirSenhaUsuario_(req, usuario));
+      case 'senha.pedidos':
+        exigirAdmin_(usuario);
+        return json_({ ok: true, pedidos: lerPedidosSenha_() });
+      case 'senha.resolver':
+        exigirAdmin_(usuario);
+        return json_(resolverPedidoSenha_(req, usuario));
       case 'config.save':
         exigirAdmin_(usuario);
         return json_(salvarConfig_(req, usuario));
@@ -579,9 +596,153 @@ function salvarUsuario_(req, admin) {
   }
   gravarUsuario_(u);
   if (existente && (dados.password || !u.active || existente.role !== u.role)) encerrarSessoesDoUsuario_(u.id, req.session);
+  if (existente && dados.password) fecharPedidosDoUsuario_(u.id, admin, 'definir');
   registrarLog_(admin.username, existente ? 'Usuário alterado' : 'Usuário criado',
     u.username + ' (' + PERFIS[u.role] + (u.active ? '' : ', inativo') + (dados.password ? ', senha definida' : '') + ')');
   incrementarVersao_();
+  return { ok: true, user: usuarioPublico_(u) };
+}
+
+/* ---------------------------------------------------------------------------
+ *  ESQUECI MINHA SENHA: pedidos ao administrador
+ *  Cada pedido fica numa propriedade do script (PSENHA_<id>). Pendentes ficam
+ *  até um administrador atender ou recusar; dos resolvidos guardamos os 30
+ *  mais recentes. Tudo também vai para a aba Log.
+ * ------------------------------------------------------------------------- */
+const PREFIXO_PEDIDO_SENHA = 'PSENHA_';
+const MAX_PEDIDOS_RESOLVIDOS = 30;
+
+function lerPedidosSenha_() {
+  const todas = PropertiesService.getScriptProperties().getProperties();
+  const lista = [];
+  Object.keys(todas).forEach(function (k) {
+    if (k.indexOf(PREFIXO_PEDIDO_SENHA) !== 0) return;
+    try { lista.push(JSON.parse(todas[k])); } catch (e) { /* ignora */ }
+  });
+  return lista.sort(function (a, b) {
+    if ((a.status === 'pendente') !== (b.status === 'pendente')) return a.status === 'pendente' ? -1 : 1;
+    return String(b.resolvedAt || b.createdAt).localeCompare(String(a.resolvedAt || a.createdAt));
+  });
+}
+
+function gravarPedidoSenha_(p) {
+  PropertiesService.getScriptProperties().setProperty(PREFIXO_PEDIDO_SENHA + p.id, JSON.stringify(p));
+}
+
+function podarPedidosSenha_() {
+  const props = PropertiesService.getScriptProperties();
+  lerPedidosSenha_().filter(function (p) { return p.status !== 'pendente'; })
+    .slice(MAX_PEDIDOS_RESOLVIDOS)
+    .forEach(function (p) { props.deleteProperty(PREFIXO_PEDIDO_SENHA + p.id); });
+}
+
+function contarPedidosSenha_() {
+  return lerPedidosSenha_().filter(function (p) { return p.status === 'pendente'; }).length;
+}
+
+/** O que a tela de login pode saber de um pedido (sem dados de outras pessoas). */
+function pedidoPublico_(p) {
+  if (!p) return null;
+  return {
+    id: p.id, status: p.status, createdAt: p.createdAt, resolvedAt: p.resolvedAt || null, tipo: p.tipo || null,
+    note: p.note || '', senhaPadrao: p.status === 'atendido' && p.tipo === 'padrao' ? SENHA_PADRAO : undefined
+  };
+}
+
+/** Pública: "Esqueci minha senha" na tela de login. */
+function pedirSenha_(req) {
+  const nome = normalizarUsuario_(req.username);
+  const usuario = lerUsuarios_().filter(function (u) { return u.username === nome && u.active; })[0];
+  if (!usuario) throw erro_('Perfil não encontrado ou inativo. Fale com um administrador.');
+  const cache = CacheService.getScriptCache();
+  const pendente = lerPedidosSenha_().filter(function (p) { return p.userId === usuario.id && p.status === 'pendente'; })[0];
+  const mensagem = String(req.message || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+  if (pendente) {
+    // reforço do mesmo pedido (no máximo um por minuto)
+    if (!cache.get('psenha_' + usuario.id)) {
+      pendente.count = (pendente.count || 1) + 1;
+      pendente.lastAt = new Date().toISOString();
+      if (mensagem) pendente.message = mensagem;
+      gravarPedidoSenha_(pendente);
+      cache.put('psenha_' + usuario.id, '1', 60);
+    }
+    return { ok: true, pedido: pedidoPublico_(pendente), repetido: true };
+  }
+  const p = {
+    id: 'ps' + Utilities.getUuid().replace(/-/g, '').slice(0, 10),
+    userId: usuario.id, username: usuario.username, name: usuario.name || usuario.username, role: usuario.role,
+    message: mensagem, device: String(req.device || '').slice(0, 20),
+    createdAt: new Date().toISOString(), lastAt: new Date().toISOString(), count: 1, status: 'pendente'
+  };
+  gravarPedidoSenha_(p);
+  cache.put('psenha_' + usuario.id, '1', 60);
+  registrarLog_(usuario.username, 'Pedido de nova senha', mensagem || 'Pela tela de login');
+  return { ok: true, pedido: pedidoPublico_(p) };
+}
+
+/** Pública: a tela de login consulta se o pedido já foi atendido. */
+function statusPedidoSenha_(req) {
+  const nome = normalizarUsuario_(req.username);
+  const raw = PropertiesService.getScriptProperties().getProperty(PREFIXO_PEDIDO_SENHA + String(req.id || ''));
+  let p = null;
+  try { p = raw ? JSON.parse(raw) : null; } catch (e) { p = null; }
+  if (!p || p.username !== nome) return { ok: true, pedido: null };
+  return { ok: true, pedido: pedidoPublico_(p) };
+}
+
+/** Troca a senha de um usuário por uma provisória e pede troca no próximo login. */
+function aplicarSenhaProvisoria_(u, senha, admin, tipo, nota) {
+  u.salt = gerarSal_();
+  u.hash = hashSenha_(senha, u.salt);
+  u.mustChange = true;
+  gravarUsuario_(u);
+  encerrarSessoesDoUsuario_(u.id, null);
+  CacheService.getScriptCache().remove('falhas_' + u.username);
+  fecharPedidosDoUsuario_(u.id, admin, tipo, nota);
+  registrarLog_(admin.username, 'Senha redefinida', u.username + (tipo === 'padrao' ? ' (senha padrão)' : ' (senha provisória definida)') + ' · troca obrigatória no próximo login');
+}
+
+function fecharPedidosDoUsuario_(userId, admin, tipo, nota) {
+  lerPedidosSenha_().forEach(function (p) {
+    if (p.userId !== userId || p.status !== 'pendente') return;
+    p.status = 'atendido'; p.tipo = tipo; p.resolvedAt = new Date().toISOString();
+    p.resolvedBy = admin.name || admin.username; p.note = nota || '';
+    gravarPedidoSenha_(p);
+  });
+  podarPedidosSenha_();
+}
+
+/** Admin: atender (senha padrão ou outra senha) ou recusar um pedido. */
+function resolverPedidoSenha_(req, admin) {
+  const props = PropertiesService.getScriptProperties();
+  const raw = props.getProperty(PREFIXO_PEDIDO_SENHA + String(req.id || ''));
+  if (!raw) throw erro_('Pedido não encontrado. Atualize a lista.');
+  const p = JSON.parse(raw);
+  if (p.status !== 'pendente') throw erro_('Este pedido já foi resolvido por ' + (p.resolvedBy || 'outro administrador') + '.');
+  const decisao = req.decisao;
+  const nota = String(req.note || '').trim().slice(0, 200);
+  if (decisao === 'recusar') {
+    p.status = 'recusado'; p.resolvedAt = new Date().toISOString(); p.resolvedBy = admin.name || admin.username; p.note = nota;
+    gravarPedidoSenha_(p);
+    podarPedidosSenha_();
+    registrarLog_(admin.username, 'Pedido de senha recusado', p.username + (nota ? ' · ' + nota : ''));
+    return { ok: true, pedido: p };
+  }
+  if (decisao !== 'padrao' && decisao !== 'definir') throw erro_('Escolha como atender o pedido.');
+  const u = lerUsuarios_().filter(function (x) { return x.id === p.userId; })[0];
+  if (!u) throw erro_('O usuário deste pedido não existe mais.');
+  let senha = SENHA_PADRAO;
+  if (decisao === 'definir') { senha = String(req.password || ''); validarSenha_(senha, lerConfig_()); }
+  aplicarSenhaProvisoria_(u, senha, admin, decisao, nota);
+  const atual = JSON.parse(props.getProperty(PREFIXO_PEDIDO_SENHA + p.id) || 'null') || p;
+  return { ok: true, pedido: atual, user: usuarioPublico_(u) };
+}
+
+/** Admin: botão "Redefinir senha" na lista de usuários (volta para a senha padrão). */
+function redefinirSenhaUsuario_(req, admin) {
+  const u = lerUsuarios_().filter(function (x) { return x.id === req.id; })[0];
+  if (!u) throw erro_('Usuário não encontrado.');
+  aplicarSenhaProvisoria_(u, SENHA_PADRAO, admin, 'padrao');
   return { ok: true, user: usuarioPublico_(u) };
 }
 
@@ -650,11 +811,12 @@ function garantirSenhaPadrao_() {
 function redefinirTodasSenhas_(origem) {
   const cache = CacheService.getScriptCache();
   const todos = lerUsuarios_();
+  const ctx = novoCtx_(''); // reaproveita o mapa de linhas: uma leitura da aba só
   todos.forEach(function (u) {
     u.salt = gerarSal_();
     u.hash = hashSenha_(SENHA_PADRAO, u.salt);
     u.mustChange = false;
-    gravarUsuario_(u);
+    upsert_(ABAS.USUARIOS, u, ctx, {});
     cache.remove('falhas_' + u.username);
   });
   // encerra as sessões abertas: todos entram de novo com a senha nova
@@ -4838,6 +5000,20 @@ const apiError = (msg, code) => { const e = new Error(msg); e.code = code || 'er
 const DEFAULT_CLOUD_URL = 'https://script.google.com/macros/s/AKfycbw0MeYucMrhdYVnWdo0-g9KpB_2IXAS-Od115_RwtZni2BPP4AxzAbE2Heg3rNfipqDrQ/exec';
 
 const cloudApi = {
+  _pings: {},
+  /** Teste de conexão compartilhado (uma chamada só para a tela toda) e com tempo limite. */
+  pingShared(url, ms = 12000) {
+    const hit = this._pings[url];
+    if (hit && Date.now() - hit.t < 30000) return hit.p;
+    let timer;
+    const p = Promise.race([
+      this.ping(url),
+      new Promise((_, rej) => { timer = setTimeout(() => rej(apiError('O servidor demorou para responder.', 'timeout')), ms); })
+    ]).finally(() => clearTimeout(timer));
+    this._pings[url] = { t: Date.now(), p };
+    p.catch(() => { if (this._pings[url] && this._pings[url].p === p) delete this._pings[url]; });
+    return p;
+  },
   /** Teste de conexão (não exige login). */
   async ping(url) {
     const u = new URL(url);
@@ -4894,6 +5070,7 @@ const ICONS = {
   trash: 'M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16',
   search: 'M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z',
   chevronRight: 'M9 5l7 7-7 7',
+  key: 'M15 7a2 2 0 012 2m4 0a6 6 0 01-7.743 5.743L11 17H9v2H7v2H4a1 1 0 01-1-1v-2.586a1 1 0 01.293-.707l5.964-5.964A6 6 0 1121 9z',
   eye: 'M15 12a3 3 0 11-6 0 3 3 0 016 0zM2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z',
   eyeOff: 'M13.875 18.825A10.05 10.05 0 0112 19c-4.478 0-8.268-2.943-9.543-7a9.97 9.97 0 011.563-3.029m5.858.908a3 3 0 114.243 4.243M9.878 9.878l4.242 4.242M9.88 9.88l-3.29-3.29m7.532 7.532l3.29 3.29M3 3l3.59 3.59m0 0A9.953 9.953 0 0112 5c4.478 0 8.268 2.943 9.543 7a10.025 10.025 0 01-4.132 5.411m0 0L21 21',
   warn: 'M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z',
@@ -6594,7 +6771,118 @@ const ProfileAvatar = ({ p, size = 'w-11 h-11 text-sm' }) => (
   <span aria-hidden="true" className={`${size} shrink-0 rounded-full grid place-items-center font-black ${PROFILE_TONE[p.role] || 'bg-slate-500 text-white'}`}>{profileInitials(p)}</span>
 );
 
-const LoginScreen = ({ cloudUrl, orgao, localNeedsSetup, localProfiles, onLogin, onCreateLocalAdmin, onConnect, onDisconnect, notice, notify }) => {
+/* =============================================================================
+ *  ESQUECI MINHA SENHA (tela de login)
+ * ========================================================================== */
+const PW_REQ_KEY = 'gabpark_pedidos_senha';
+const loadPwReqs = () => { try { return JSON.parse(localStorage.getItem(PW_REQ_KEY) || '{}') || {}; } catch (e) { return {}; } };
+const savePwReq = (username, req) => {
+  try {
+    const all = loadPwReqs();
+    if (req) all[username] = req; else delete all[username];
+    localStorage.setItem(PW_REQ_KEY, JSON.stringify(all));
+  } catch (e) { /* ok */ }
+};
+
+const ForgotPasswordModal = ({ profile, backend, onClose, onSent }) => {
+  const [message, setMessage] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const send = async (e) => {
+    e.preventDefault();
+    setBusy(true); setError('');
+    try {
+      const pedido = await backend.requestReset(profile.username, message);
+      savePwReq(profile.username, { id: pedido.id, createdAt: pedido.createdAt });
+      onSent(pedido);
+    } catch (err) { setError(describeFetchError(err)); setBusy(false); }
+  };
+  return (
+    <Modal onClose={onClose} maxW="max-w-md" z="z-[660]">
+      <form id="forgot-form" onSubmit={send} className="p-6 space-y-4">
+        <div className="flex items-start gap-4">
+          <div className="p-3 rounded-2xl bg-amber-100 text-amber-700 shrink-0"><Icon name="key" className="w-6 h-6" /></div>
+          <div>
+            <h3 className="text-lg font-black text-slate-900">Esqueci minha senha</h3>
+            <p className="text-sm text-slate-500 mt-1">O pedido vai para os administradores do sistema. Quando um deles redefinir sua senha, esta tela avisa, e no primeiro acesso você cria uma senha nova.</p>
+          </div>
+        </div>
+        <div className="flex items-center gap-3 p-3 rounded-xl border border-slate-200 bg-slate-50">
+          <ProfileAvatar p={profile} />
+          <div className="min-w-0"><p className="text-sm font-black text-slate-800 truncate">{profile.name || profile.username}</p><p className="text-xs font-bold text-slate-500">{ROLE_LABEL[profile.role] || profile.username}</p></div>
+        </div>
+        <Field label="Recado para o administrador (opcional)">
+          <textarea id="forgot-msg" value={message} onChange={(e) => setMessage(e.target.value.slice(0, 200))} rows={2} className={`${inputCls} resize-none`} placeholder="Ex.: estou na recepção, ramal 2345" />
+        </Field>
+        {error && <p role="alert" className="text-sm font-bold text-rose-600">{error}</p>}
+        <div className="flex gap-3 justify-end pt-1">
+          <button type="button" onClick={onClose} className="px-5 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-sm">Cancelar</button>
+          <button type="submit" disabled={busy} className="px-5 py-2.5 rounded-xl bg-[#0f2a4a] hover:bg-[#163a63] disabled:opacity-60 text-white font-black text-sm">{busy ? 'Enviando…' : 'Enviar pedido'}</button>
+        </div>
+      </form>
+    </Modal>
+  );
+};
+
+/** Situação do pedido de senha do perfil escolhido, com consulta automática enquanto está pendente. */
+const usePwRequest = (backend, username) => {
+  const [req, setReq] = useState(null);
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    setReq(null);
+    if (!username || !backend || !backend.resetStatus) return;
+    const saved = loadPwReqs()[username];
+    if (!saved) return;
+    let alive = true;
+    let timer = null;
+    setReq({ id: saved.id, status: 'pendente', createdAt: saved.createdAt, checking: true });
+    const check = async () => {
+      try {
+        const p = await backend.resetStatus(username, saved.id);
+        if (!alive) return;
+        if (!p) { savePwReq(username, null); setReq(null); return; }
+        setReq(p);
+        if (p.status === 'pendente') timer = setTimeout(check, 20000);
+      } catch (e) {
+        if (alive) { setReq((r) => r && { ...r, checking: false }); timer = setTimeout(check, 30000); }
+      }
+    };
+    check();
+    return () => { alive = false; clearTimeout(timer); };
+  }, [backend, username, tick]);
+  return [req, () => setTick((t) => t + 1), (p) => setReq(p)];
+};
+
+const PwRequestBanner = ({ req, onUsePadrao, onRefresh, onDismiss }) => {
+  if (!req) return null;
+  const when = req.createdAt ? formatDate(req.createdAt) : '';
+  if (req.status === 'pendente') return (
+    <div id="pw-banner" className="bg-amber-50 border border-amber-200 text-amber-900 rounded-xl px-4 py-3 text-sm">
+      <p className="font-black flex items-center gap-2"><Icon name="clock" className="w-4 h-4" />Pedido de nova senha enviado</p>
+      <p className="font-medium mt-0.5">{when && `Em ${when}. `}Aguardando um administrador. Esta tela confere sozinha.</p>
+      <button type="button" onClick={onRefresh} className="mt-1.5 text-xs font-black underline">Conferir agora</button>
+    </div>
+  );
+  if (req.status === 'atendido') return (
+    <div id="pw-banner" className="bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-xl px-4 py-3 text-sm">
+      <p className="font-black flex items-center gap-2"><Icon name="check" className="w-4 h-4" />Sua senha foi redefinida</p>
+      {req.senhaPadrao
+        ? <p className="font-medium mt-0.5">Entre com a senha padrão <b className="font-mono">{req.senhaPadrao}</b>. Em seguida o sistema pede uma senha nova, só sua.</p>
+        : <p className="font-medium mt-0.5">O administrador definiu uma senha provisória. Peça a ele e entre; em seguida você cria uma senha nova.</p>}
+      {req.note && <p className="mt-1 text-xs font-bold">Recado: {req.note}</p>}
+      {req.senhaPadrao && <button type="button" onClick={() => onUsePadrao(req.senhaPadrao)} className="mt-1.5 text-xs font-black underline">Preencher a senha padrão</button>}
+    </div>
+  );
+  return (
+    <div id="pw-banner" className="bg-rose-50 border border-rose-200 text-rose-800 rounded-xl px-4 py-3 text-sm">
+      <p className="font-black">Pedido de nova senha recusado</p>
+      <p className="font-medium mt-0.5">{req.note ? `Motivo: ${req.note}. ` : ''}Fale diretamente com um administrador.</p>
+      <button type="button" onClick={onDismiss} className="mt-1.5 text-xs font-black underline">Ok, entendi</button>
+    </div>
+  );
+};
+
+const LoginScreen = ({ backend, cloudUrl, orgao, localNeedsSetup, localProfiles, onLogin, onCreateLocalAdmin, onConnect, onDisconnect, notice, notify }) => {
   const [form, setForm] = useState({ username: '', password: '', name: '', confirm: '' });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -6603,6 +6891,8 @@ const LoginScreen = ({ cloudUrl, orgao, localNeedsSetup, localProfiles, onLogin,
   const [picked, setPicked] = useState(null);      // perfil escolhido
   const [manual, setManual] = useState(false);     // digitar o usuário (sem lista)
   const [query, setQuery] = useState('');
+  const [attempt, setAttempt] = useState(0);
+  const [forgotOpen, setForgotOpen] = useState(false);
   const passRef = useRef(null);
   const set = (k) => (e) => { setForm({ ...form, [k]: e.target.value }); setError(''); };
 
@@ -6611,11 +6901,11 @@ const LoginScreen = ({ cloudUrl, orgao, localNeedsSetup, localProfiles, onLogin,
     setRemote(null);
     if (!cloudUrl) return;
     setRemote({ state: 'loading' });
-    cloudApi.ping(cloudUrl)
+    cloudApi.pingShared(cloudUrl, 12000)
       .then((r) => alive && setRemote({ state: r.configurada ? 'ok' : 'setup', name: r.planilha, orgao: r.orgao, perfis: Array.isArray(r.perfis) ? r.perfis : null }))
-      .catch((e) => alive && setRemote({ state: 'error', msg: describeFetchError(e) }));
+      .catch((e) => alive && setRemote({ state: 'error', slow: e.code === 'timeout', msg: describeFetchError(e) }));
     return () => { alive = false; };
-  }, [cloudUrl]);
+  }, [cloudUrl, attempt]);
 
   const profiles = useMemo(() => {
     const list = cloudUrl ? (remote && remote.perfis) || [] : (localProfiles || []);
@@ -6623,6 +6913,8 @@ const LoginScreen = ({ cloudUrl, orgao, localNeedsSetup, localProfiles, onLogin,
     return list.slice().sort((a, b) => (order[a.role] ?? 9) - (order[b.role] ?? 9) || String(a.name || a.username).localeCompare(String(b.name || b.username), 'pt-BR'));
   }, [cloudUrl, remote, localProfiles]);
 
+  const reqUser = picked ? picked.username : '';
+  const [pwReq, refreshPwReq, setPwReq] = usePwRequest(backend, reqUser);
   const lastUser = useMemo(() => { try { return localStorage.getItem(LAST_PROFILE_KEY) || ''; } catch (e) { return ''; } }, []);
   const choose = (p) => { setPicked(p); setForm((f) => ({ ...f, username: p.username, password: '' })); setError(''); };
   const back = () => { setPicked(null); setManual(false); setForm((f) => ({ ...f, username: '', password: '' })); setError(''); };
@@ -6636,12 +6928,18 @@ const LoginScreen = ({ cloudUrl, orgao, localNeedsSetup, localProfiles, onLogin,
         if (form.password !== form.confirm) throw new Error('As senhas não conferem.');
         await onCreateLocalAdmin({ username: form.username, name: form.name, password: form.password });
       } else {
+        const uname = String(form.username).trim().toLowerCase();
         await onLogin(form.username, form.password);
-        try { localStorage.setItem(LAST_PROFILE_KEY, String(form.username).trim().toLowerCase()); } catch (e2) { /* ok */ }
+        try { localStorage.setItem(LAST_PROFILE_KEY, uname); } catch (e2) { /* ok */ }
+        // entrou: o pedido de senha (se houver e já tiver sido atendido) deixa de ser mostrado
+        const saved = loadPwReqs()[uname];
+        if (saved && (!pwReq || pwReq.status !== 'pendente')) savePwReq(uname, null);
       }
     } catch (err) {
       setError(err.code === 'setup' ? 'O sistema ainda não foi configurado. Fale com o administrador.'
-        : err.code === 'login' ? 'Senha incorreta para este perfil.' : describeFetchError(err));
+        : err.code === 'login' ? 'Senha incorreta para este perfil. Se não lembrar, use "Esqueci minha senha".'
+        : err.code === 'locked' ? 'Muitas tentativas erradas: este perfil está bloqueado por 15 minutos. Use "Esqueci minha senha" para pedir uma nova ao administrador.'
+        : describeFetchError(err));
       setBusy(false);
     }
   };
@@ -6689,13 +6987,19 @@ const LoginScreen = ({ cloudUrl, orgao, localNeedsSetup, localProfiles, onLogin,
 
             {remote && (remote.state === 'error' || remote.state === 'setup') && (
               <div className="bg-rose-50 border border-rose-200 text-rose-700 text-sm font-bold rounded-xl px-4 py-3">
-                {remote.state === 'setup' ? 'O sistema ainda não foi configurado. Fale com o administrador.' : 'Sem conexão com o servidor agora. Confira a internet e tente novamente.'}
+                {remote.state === 'setup' ? 'O sistema ainda não foi configurado. Fale com o administrador.'
+                  : remote.slow ? 'O servidor está demorando para responder. Você pode digitar seu usuário abaixo ou tentar de novo.'
+                  : 'Sem conexão com o servidor agora. Confira a internet e tente novamente.'}
+                {remote.state === 'error' && <button type="button" onClick={() => setAttempt((n) => n + 1)} className="block mt-2 text-xs font-black underline">Tentar de novo</button>}
               </div>
             )}
             <InstallAppButton variant="login" notify={notify} />
 
             {step === 'pick' && loadingProfiles && (
-              <ul className="space-y-2" aria-busy="true">{[0, 1, 2].map((i) => <li key={i} className="h-[62px] rounded-xl loading-shimmer bg-slate-100"></li>)}</ul>
+              <div className="space-y-3">
+                <ul className="space-y-2" aria-busy="true" aria-label="Carregando perfis">{[0, 1, 2].map((i) => <li key={i} className="h-[62px] rounded-xl loading-shimmer bg-slate-100"></li>)}</ul>
+                <button type="button" onClick={() => { setManual(true); setError(''); }} className="text-xs font-bold text-slate-400 hover:text-slate-600">Digitar meu usuário</button>
+              </div>
             )}
 
             {step === 'pick' && !loadingProfiles && (
@@ -6726,6 +7030,12 @@ const LoginScreen = ({ cloudUrl, orgao, localNeedsSetup, localProfiles, onLogin,
               </div>
             )}
 
+            {step === 'password' && picked && pwReq && (
+              <PwRequestBanner req={pwReq} onRefresh={refreshPwReq}
+                onUsePadrao={(pw) => { setForm((f) => ({ ...f, password: pw })); setError(''); if (passRef.current) passRef.current.focus(); }}
+                onDismiss={() => { savePwReq(picked.username, null); setPwReq(null); }} />
+            )}
+
             {step === 'setup' && <Field label="Seu nome"><input id="l-name" value={form.name} onChange={set('name')} required className={inputCls} placeholder="Ex.: Ana Ribeiro" autoComplete="name" /></Field>}
             {(step === 'setup' || (step === 'password' && !picked)) && (
               <Field label="Usuário"><input id="l-user" value={form.username} onChange={set('username')} required className={inputCls} placeholder={firstRun ? 'Ex.: ana.ribeiro' : 'seu.usuario'} autoComplete="username" autoCapitalize="none" spellCheck="false" autoFocus /></Field>
@@ -6734,6 +7044,13 @@ const LoginScreen = ({ cloudUrl, orgao, localNeedsSetup, localProfiles, onLogin,
             {step !== 'pick' && (
               <div ref={(el) => { passRef.current = el && el.querySelector('input'); }}>
                 <Field label="Senha"><PasswordInput id="l-pass" name="password" value={form.password} onChange={set('password')} autoComplete={firstRun ? 'new-password' : 'current-password'} /></Field>
+                {!firstRun && backend && backend.requestReset && !(pwReq && pwReq.status === 'pendente') && (
+                  <div className="flex justify-end mt-1.5">
+                    <button type="button" id="forgot-link" disabled={!picked && !String(form.username).trim()}
+                      onClick={() => setForgotOpen(true)}
+                      className="text-xs font-black text-blue-700 hover:text-blue-900 disabled:text-slate-300">Esqueci minha senha</button>
+                  </div>
+                )}
               </div>
             )}
             {step === 'setup' && <Field label="Confirme a senha"><PasswordInput id="l-pass2" name="confirm" value={form.confirm} onChange={set('confirm')} autoComplete="new-password" /></Field>}
@@ -6751,6 +7068,18 @@ const LoginScreen = ({ cloudUrl, orgao, localNeedsSetup, localProfiles, onLogin,
           </form>
         </section>
       </div>
+      {forgotOpen && (
+        <ForgotPasswordModal backend={backend}
+          profile={picked || { username: String(form.username).trim().toLowerCase(), name: String(form.username).trim() }}
+          onClose={() => setForgotOpen(false)}
+          onSent={(p) => {
+            setForgotOpen(false);
+            setError('');
+            notify && notify('Pedido enviado aos administradores.', 'success');
+            if (picked) setPwReq(p);
+            else { const u = String(form.username).trim().toLowerCase(); setPicked(profiles.find((x) => x.username === u) || { username: u, name: u, role: '' }); }
+          }} />
+      )}
       {connOpen && <ConnectionModal url={cloudUrl} notify={notify} onClose={() => setConnOpen(false)}
         onSave={(u) => { setConnOpen(false); onConnect(u); }} onDisconnect={() => { setConnOpen(false); onDisconnect(); }} />}
       {/* acesso discreto à conexão (só para o administrador, caso o endereço do servidor mude) */}
@@ -7091,10 +7420,122 @@ const UserModal = ({ user, minLength, onSave, onClose }) => {
   );
 };
 
-const UsersView = ({ backend, currentUser, minLength, isLocal, ask, notify }) => {
+/* =============================================================================
+ *  PEDIDOS DE NOVA SENHA (administração)
+ * ========================================================================== */
+const PwRequestsPanel = ({ backend, ask, notify, onChanged, onResolved, hint }) => {
+  const [list, setList] = useState(null);
+  const [error, setError] = useState('');
+  const [busyId, setBusyId] = useState('');
+  const [custom, setCustom] = useState({});        // id -> senha digitada
+  const [showHistory, setShowHistory] = useState(false);
+  const now = useNow(30000);
+  const load = useCallback(async () => {
+    try { const l = await backend.listResets(); setList(l); setError(''); onChanged && onChanged(l.filter((p) => p.status === 'pendente').length); }
+    catch (e) { setError(describeFetchError(e)); }
+  }, [backend]);
+  useEffect(() => { load(); const t = setInterval(load, 30000); return () => clearInterval(t); }, [load, hint]);
+
+  const resolve = async (p, decisao, extra = {}) => {
+    setBusyId(p.id);
+    try {
+      await backend.resolveReset(p.id, decisao, extra.password, extra.note);
+      notify(decisao === 'recusar' ? `Pedido de ${p.name} recusado.`
+        : decisao === 'padrao' ? `Senha de ${p.name} redefinida para a senha padrão. No próximo login ${p.name.split(' ')[0]} cria uma nova.`
+        : `Senha provisória de ${p.name} definida. Informe a ela por um canal seguro.`, decisao === 'recusar' ? 'info' : 'success');
+      setCustom((c) => { const n = { ...c }; delete n[p.id]; return n; });
+      onResolved && onResolved();
+      await load();
+    } catch (e) { notify(describeFetchError(e), 'error'); load(); }
+    setBusyId('');
+  };
+  const refuse = (p) => ask({
+    title: `Recusar o pedido de ${p.name}?`,
+    message: 'A pessoa vê na tela de login que o pedido foi recusado e que deve falar com um administrador.',
+    confirmLabel: 'Recusar pedido', danger: true,
+    onConfirm: () => resolve(p, 'recusar')
+  });
+
+  if (error && !list) return null;
+  if (!list) return null;
+  const pending = list.filter((p) => p.status === 'pendente');
+  const done = list.filter((p) => p.status !== 'pendente');
+  if (!pending.length && !done.length) return null;
+
+  return (
+    <section id="pw-requests" className={`rounded-2xl border overflow-hidden ${pending.length ? 'border-amber-300 bg-amber-50/60' : 'border-slate-200 bg-white'}`}>
+      <div className="px-5 py-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <div className={`p-2.5 rounded-xl ${pending.length ? 'bg-amber-100 text-amber-700' : 'bg-slate-100 text-slate-500'}`}><Icon name="key" className="w-5 h-5" /></div>
+          <div>
+            <h3 className="font-black text-slate-800">Pedidos de nova senha</h3>
+            <p className="text-xs font-bold text-slate-500">{pending.length ? `${pending.length} aguardando atendimento` : 'Nenhum pedido aguardando'}</p>
+          </div>
+        </div>
+        {done.length > 0 && <button type="button" onClick={() => setShowHistory(!showHistory)} className="text-xs font-black text-blue-700 hover:text-blue-900">{showHistory ? 'Ocultar histórico' : `Ver histórico (${done.length})`}</button>}
+      </div>
+
+      {pending.length > 0 && (
+        <ul className="px-3 pb-3 space-y-2">
+          {pending.map((p) => {
+            const typing = custom[p.id] !== undefined;
+            return (
+              <li key={p.id} data-request={p.username} className="bg-white rounded-xl border border-amber-200 p-4 shadow-sm">
+                <div className="flex items-start gap-3">
+                  <ProfileAvatar p={p} />
+                  <div className="min-w-0 flex-1">
+                    <p className="font-black text-slate-800">{p.name} <span className="font-mono text-xs text-slate-500 font-bold">{p.username}</span></p>
+                    <p className="text-xs font-bold text-slate-500">{ROLE_LABEL[p.role] || p.role} · pediu {ago(new Date(p.lastAt || p.createdAt).getTime(), now)}{p.count > 1 ? ` · ${p.count} vezes` : ''}{p.device ? ` · pelo ${p.device}` : ''}</p>
+                    {p.message && <p className="mt-1.5 text-sm text-slate-700 bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5">“{p.message}”</p>}
+                  </div>
+                </div>
+                {typing ? (
+                  <div className="mt-3 flex flex-col sm:flex-row gap-2">
+                    <input autoFocus type="text" value={custom[p.id]} onChange={(e) => setCustom({ ...custom, [p.id]: e.target.value })} className={`${inputCls} font-mono flex-1`} placeholder="Senha provisória" aria-label={`Senha provisória para ${p.name}`} />
+                    <div className="flex gap-2">
+                      <button type="button" disabled={busyId === p.id || !custom[p.id]} onClick={() => resolve(p, 'definir', { password: custom[p.id] })} className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-black">Salvar senha</button>
+                      <button type="button" onClick={() => setCustom((c) => { const n = { ...c }; delete n[p.id]; return n; })} className="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold">Cancelar</button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <button type="button" disabled={busyId === p.id} onClick={() => resolve(p, 'padrao')} className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-black flex items-center gap-1.5"><Icon name="check" className="w-4 h-4" />{busyId === p.id ? 'Salvando…' : 'Redefinir para a senha padrão'}</button>
+                    <button type="button" disabled={busyId === p.id} onClick={() => setCustom({ ...custom, [p.id]: '' })} className="px-4 py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-black">Definir outra senha</button>
+                    <button type="button" disabled={busyId === p.id} onClick={() => refuse(p)} className="px-4 py-2 rounded-xl text-rose-600 hover:bg-rose-50 text-xs font-black">Recusar</button>
+                  </div>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+
+      {showHistory && done.length > 0 && (
+        <ul className="border-t border-slate-200 bg-white divide-y divide-slate-100">
+          {done.map((p) => (
+            <li key={p.id} className="px-5 py-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+              <span className={`font-black uppercase tracking-wider px-2 py-0.5 rounded-full border ${p.status === 'atendido' ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-rose-50 text-rose-700 border-rose-200'}`}>{p.status === 'atendido' ? 'Atendido' : 'Recusado'}</span>
+              <span className="font-black text-slate-800">{p.name}</span>
+              <span className="font-bold text-slate-500">{p.status === 'atendido' ? (p.tipo === 'padrao' ? 'senha padrão' : 'senha provisória') : ''}</span>
+              <span className="font-bold text-slate-400 ml-auto">{p.resolvedBy ? `${p.resolvedBy} · ` : ''}{p.resolvedAt ? formatDate(p.resolvedAt) : ''}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+};
+
+const USER_FILTERS = [
+  ['todos', 'Todos'], ['admin', 'Administradores'], ['operador', 'Operadores'], ['consultor', 'Consultores'], ['troca', 'Troca de senha pendente'], ['inativos', 'Inativos']
+];
+const UsersView = ({ backend, currentUser, minLength, isLocal, ask, notify, pwHint, onPwPending }) => {
   const [users, setUsers] = useState(null);
   const [error, setError] = useState('');
   const [editing, setEditing] = useState(null);
+  const [query, setQuery] = useState('');
+  const [filter, setFilter] = useState('todos');
+  const [reqTick, setReqTick] = useState(0);
   const load = useCallback(async () => {
     setError('');
     try { setUsers(await backend.listUsers()); } catch (e) { setError(describeFetchError(e)); }
@@ -7105,7 +7546,7 @@ const UsersView = ({ backend, currentUser, minLength, isLocal, ask, notify }) =>
     const saved = await backend.saveUser(u);
     setEditing(null);
     notify(u.id ? `Usuário ${saved.username} atualizado.` : `Usuário ${saved.username} criado.${u.password ? ' Informe a senha a ele por um canal seguro.' : ''}`, 'success');
-    load();
+    load(); setReqTick((t) => t + 1);
   };
   const remove = (u) => ask({
     title: `Excluir o usuário ${u.username}?`,
@@ -7116,8 +7557,31 @@ const UsersView = ({ backend, currentUser, minLength, isLocal, ask, notify }) =>
       catch (e) { notify(describeFetchError(e), 'error'); }
     }
   });
+  const resetPw = (u) => ask({
+    title: `Redefinir a senha de ${u.name}?`,
+    message: `A senha volta para a senha padrão do sistema (123456789) e as sessões abertas de ${u.name.split(' ')[0]} são encerradas.\n\nNo próximo login o sistema obriga a criar uma senha nova.`,
+    confirmLabel: 'Redefinir senha',
+    onConfirm: async () => {
+      try { await backend.resetUserPassword(u.id); notify(`Senha de ${u.name} redefinida para a senha padrão.`, 'success'); load(); setReqTick((t) => t + 1); }
+      catch (e) { notify(describeFetchError(e), 'error'); }
+    }
+  });
 
-  const counts = (users || []).reduce((a, u) => { if (u.active) a[u.role] = (a[u.role] || 0) + 1; return a; }, {});
+  const all = users || [];
+  const counts = {
+    todos: all.length,
+    admin: all.filter((u) => u.active && u.role === 'admin').length,
+    operador: all.filter((u) => u.active && u.role === 'operador').length,
+    consultor: all.filter((u) => u.active && u.role === 'consultor').length,
+    troca: all.filter((u) => u.mustChange).length,
+    inativos: all.filter((u) => !u.active).length
+  };
+  const q = query.trim().toLowerCase();
+  const order = { admin: 0, operador: 1, consultor: 2 };
+  const shown = all
+    .filter((u) => filter === 'todos' ? true : filter === 'troca' ? u.mustChange : filter === 'inativos' ? !u.active : u.active && u.role === filter)
+    .filter((u) => !q || `${u.name} ${u.username}`.toLowerCase().includes(q))
+    .sort((a, b) => (b.active - a.active) || ((order[a.role] ?? 9) - (order[b.role] ?? 9)) || String(a.name).localeCompare(String(b.name), 'pt-BR'));
   const roleChip = { admin: 'bg-violet-100 text-violet-800 border-violet-200', operador: 'bg-blue-100 text-blue-800 border-blue-200', consultor: 'bg-slate-100 text-slate-700 border-slate-200' };
 
   return (
@@ -7131,29 +7595,47 @@ const UsersView = ({ backend, currentUser, minLength, isLocal, ask, notify }) =>
           <button onClick={() => setEditing({})} className="bg-blue-600 hover:bg-blue-700 text-white text-sm font-black px-5 py-2.5 rounded-xl shadow flex items-center gap-2 self-start"><Icon name="plus" className="w-4 h-4" strokeWidth={2.5} />Novo usuário</button>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-          {Object.keys(ROLE_LABEL).map((r) => (
-            <div key={r} className="glass rounded-xl p-4">
-              <p className="text-xs font-bold text-slate-500 uppercase tracking-wider">{ROLE_LABEL[r]}</p>
-              <p className="text-2xl font-black text-slate-800 tabular-nums">{counts[r] || 0}</p>
-              <p className="text-xs text-slate-500 mt-1">{ROLE_HELP[r]}</p>
-            </div>
+        <PwRequestsPanel backend={backend} ask={ask} notify={notify} hint={`${pwHint}-${reqTick}`} onChanged={(n) => onPwPending && onPwPending(n)} onResolved={load} />
+
+        <div className="grid grid-cols-3 gap-3">
+          {['admin', 'operador', 'consultor'].map((r) => (
+            <button key={r} type="button" onClick={() => setFilter(filter === r ? 'todos' : r)} aria-pressed={filter === r}
+              className={`text-left glass rounded-xl p-3 sm:p-4 border-2 transition-colors ${filter === r ? 'border-blue-500' : 'border-transparent hover:border-slate-300'}`}>
+              <p className="text-[10px] sm:text-xs font-bold text-slate-500 uppercase tracking-wider truncate">{ROLE_LABEL[r]}</p>
+              <p className="text-2xl font-black text-slate-800 tabular-nums">{counts[r]}</p>
+              <p className="hidden sm:block text-xs text-slate-500 mt-1">{ROLE_HELP[r]}</p>
+            </button>
           ))}
         </div>
 
         <div className="glass rounded-2xl border border-slate-200 overflow-hidden">
+          <div className="p-3 sm:p-4 border-b border-slate-200 bg-white/70 space-y-3">
+            <div className="relative">
+              <Icon name="search" className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input id="users-search" value={query} onChange={(e) => setQuery(e.target.value)} className={`${inputCls} pl-9`} placeholder="Buscar por nome ou usuário" aria-label="Buscar usuário" />
+            </div>
+            <div className="flex gap-2 overflow-x-auto no-scrollbar -mx-1 px-1">
+              {USER_FILTERS.map(([k, l]) => (
+                <button key={k} type="button" onClick={() => setFilter(k)} aria-pressed={filter === k}
+                  className={`shrink-0 px-3 py-1.5 rounded-lg text-xs font-black border ${filter === k ? 'bg-slate-800 text-white border-slate-800' : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'}`}>
+                  {l} <span className="tabular-nums opacity-70">{counts[k]}</span>
+                </button>
+              ))}
+            </div>
+          </div>
           {error ? <div className="p-8 text-center"><p className="font-bold text-rose-600">{error}</p><button onClick={load} className="mt-3 text-sm font-black text-blue-700 underline">Tentar de novo</button></div>
-            : !users ? <p className="p-8 text-center text-slate-500 font-bold">Carregando usuários…</p> : (
+            : !users ? <p className="p-8 text-center text-slate-500 font-bold">Carregando usuários…</p>
+            : shown.length === 0 ? <p className="p-8 text-center text-slate-500 font-bold">Nenhum usuário neste filtro.</p> : (
               <div className="overflow-x-auto">
                 <table className="rtable w-full text-left text-sm whitespace-nowrap">
                   <thead className="bg-slate-100 text-slate-600 font-bold border-b border-slate-200">
                     <tr><th className="px-5 py-3.5">Usuário</th><th className="px-5 py-3.5">Perfil</th><th className="px-5 py-3.5">Situação</th><th className="px-5 py-3.5">Último acesso</th><th className="px-5 py-3.5 text-right">Ações</th></tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {users.map((u) => (
-                      <tr key={u.id} className="hover:bg-white/70">
+                    {shown.map((u) => (
+                      <tr key={u.id} data-user={u.username} className={`hover:bg-white/70 ${u.active ? '' : 'opacity-60'}`}>
                         <td data-label="Usuário" className="px-5 py-3"><div className="flex items-center gap-3">
-                          <div className="w-9 h-9 rounded-full bg-[#0f2a4a] text-white flex items-center justify-center text-xs font-black">{(u.name || u.username).split(' ').filter(Boolean).map((p) => p[0]).join('').slice(0, 2).toUpperCase()}</div>
+                          <ProfileAvatar p={u} size="w-9 h-9 text-xs" />
                           <div><p className="font-black text-slate-800">{u.name}{u.id === currentUser.id && <span className="ml-2 text-[10px] font-black uppercase tracking-wider text-blue-600">você</span>}</p><p className="text-xs font-mono text-slate-500">{u.username}</p></div>
                         </div></td>
                         <td data-label="Perfil" className="px-5 py-3"><span className={`text-[11px] font-black uppercase tracking-wider px-2.5 py-1 rounded-full border ${roleChip[u.role]}`}>{ROLE_LABEL[u.role]}</span></td>
@@ -7161,6 +7643,7 @@ const UsersView = ({ backend, currentUser, minLength, isLocal, ask, notify }) =>
                         <td data-label="Último acesso" className="px-5 py-3 text-xs font-bold text-slate-500 tabular-nums">{u.lastLogin ? formatDate(u.lastLogin) : 'Nunca entrou'}</td>
                         <td data-label="" data-rt="actions" className="px-5 py-3 text-right"><div className="flex gap-2 justify-end">
                           <button onClick={() => setEditing(u)} className="text-blue-700 hover:text-white font-bold text-xs px-3 py-1.5 bg-blue-50 hover:bg-blue-600 rounded-lg border border-blue-200 flex items-center gap-1"><Icon name="edit" className="w-3.5 h-3.5" />Editar</button>
+                          {u.id !== currentUser.id && <button onClick={() => resetPw(u)} title="Redefinir senha" className="text-amber-700 hover:text-white font-bold text-xs px-3 py-1.5 bg-amber-50 hover:bg-amber-600 rounded-lg border border-amber-200 flex items-center gap-1"><Icon name="key" className="w-3.5 h-3.5" />Senha</button>}
                           {u.id !== currentUser.id && <button onClick={() => remove(u)} aria-label={`Excluir ${u.username}`} className="text-rose-600 hover:text-white font-bold text-xs px-2.5 py-1.5 bg-rose-50 hover:bg-rose-600 rounded-lg border border-rose-200"><Icon name="trash" className="w-3.5 h-3.5" /></button>}
                         </div></td>
                       </tr>
@@ -7546,6 +8029,7 @@ const AlertsPanel = ({ alerts, onClose, onAction, canOperate }) => {
                     {a.spotId && <button onClick={() => onAction('locate', a)} className="text-[11px] font-black px-2.5 py-1 rounded-lg bg-slate-50 text-slate-700 border border-slate-200 hover:bg-slate-100">Ver no mapa</button>}
                     {a.kind === 'autorizacao' && canOperate && <button onClick={() => onAction('report', a)} className="text-[11px] font-black px-2.5 py-1 rounded-lg bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100">Registrar ocorrência</button>}
                     {a.incidentId && <button onClick={() => onAction('incident', a)} className="text-[11px] font-black px-2.5 py-1 rounded-lg bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-100">Abrir ocorrência</button>}
+                    {a.kind === 'senha' && <button onClick={() => onAction('senha', a)} className="text-[11px] font-black px-2.5 py-1 rounded-lg bg-amber-500 text-white hover:bg-amber-600">Atender pedidos</button>}
                     {a.authId && <button onClick={() => onAction('auth', a)} className="text-[11px] font-black px-2.5 py-1 rounded-lg bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-100">Ver autorizados</button>}
                   </div>
                 </div>
@@ -8936,8 +9420,18 @@ const remoteBackend = (url, getToken) => ({
   listUsers: () => cloudApi.call(url, 'users.list', {}, getToken()).then((r) => r.users),
   saveUser: (u) => cloudApi.call(url, 'users.save', { user: { id: u.id, username: u.username, name: u.name, role: u.role, active: u.active, mustChange: u.mustChange, password: u.password } }, getToken()).then((r) => r.user),
   deleteUser: (id) => cloudApi.call(url, 'users.delete', { id }, getToken()),
-  saveConfig: (values) => cloudApi.call(url, 'config.save', { values }, getToken())
+  saveConfig: (values) => cloudApi.call(url, 'config.save', { values }, getToken()),
+  // esqueci minha senha
+  requestReset: (username, message) => cloudApi.call(url, 'senha.pedir', { username, message, device: window.innerWidth <= 1024 ? 'celular' : 'computador' }).then((r) => r.pedido),
+  resetStatus: (username, id) => cloudApi.call(url, 'senha.status', { username, id }).then((r) => r.pedido),
+  listResets: () => cloudApi.call(url, 'senha.pedidos', {}, getToken()).then((r) => r.pedidos || []),
+  resolveReset: (id, decisao, password, note) => cloudApi.call(url, 'senha.resolver', { id, decisao, password, note }, getToken()),
+  resetUserPassword: (id) => cloudApi.call(url, 'users.resetPassword', { id }, getToken()).then((r) => r.user)
 });
+
+/* Senha padrão (a mesma do Code.gs) e pedidos de senha do modo local. */
+const SENHA_PADRAO = '123456789';
+const LS_PW_LOCAL = 'gabpark_local_pedidos_senha';
 
 const localBackend = (getUserId) => {
   const read = () => loadJSON(LS.users, []);
@@ -9010,6 +9504,52 @@ const localBackend = (getUserId) => {
       check(!(u.role === 'admin' && u.active && list.filter((x) => x.role === 'admin' && x.active).length <= 1), 'É preciso manter pelo menos um administrador ativo.');
       write(list.filter((x) => x.id !== id));
     },
+    async requestReset(username, message) {
+      const uname = String(username || '').trim().toLowerCase();
+      const u = read().find((x) => x.username === uname && x.active);
+      check(u, 'Perfil não encontrado ou inativo. Fale com um administrador.');
+      const list = loadJSON(LS_PW_LOCAL, []);
+      const open = list.find((p) => p.userId === u.id && p.status === 'pendente');
+      const now = new Date().toISOString();
+      if (open) { open.count = (open.count || 1) + 1; open.lastAt = now; if (message) open.message = String(message).slice(0, 200); saveJSON(LS_PW_LOCAL, list); return open; }
+      const p = { id: uid('ps'), userId: u.id, username: u.username, name: u.name, role: u.role, message: String(message || '').slice(0, 200), device: 'este navegador', createdAt: now, lastAt: now, count: 1, status: 'pendente' };
+      saveJSON(LS_PW_LOCAL, [p, ...list].slice(0, 60));
+      return p;
+    },
+    async resetStatus(username, id) {
+      const p = loadJSON(LS_PW_LOCAL, []).find((x) => x.id === id && x.username === username);
+      return p ? { ...p, senhaPadrao: p.status === 'atendido' && p.tipo === 'padrao' ? SENHA_PADRAO : undefined } : null;
+    },
+    async listResets() {
+      return loadJSON(LS_PW_LOCAL, []).slice().sort((a, b) => ((a.status === 'pendente') === (b.status === 'pendente') ? String(b.resolvedAt || b.createdAt).localeCompare(String(a.resolvedAt || a.createdAt)) : a.status === 'pendente' ? -1 : 1));
+    },
+    async _applyTemp(userId, password, tipo, note) {
+      const list = read();
+      const u = list.find((x) => x.id === userId);
+      check(u, 'Usuário não encontrado.');
+      u.salt = newSalt(); u.hash = await hashPassword(String(password), u.salt); u.mustChange = true;
+      write(list);
+      const me = read().find((x) => x.id === getUserId());
+      const reqs = loadJSON(LS_PW_LOCAL, []);
+      reqs.forEach((p) => { if (p.userId === userId && p.status === 'pendente') Object.assign(p, { status: 'atendido', tipo, note: note || '', resolvedAt: new Date().toISOString(), resolvedBy: me ? me.name : 'Administrador' }); });
+      saveJSON(LS_PW_LOCAL, reqs);
+      return publicUser(u);
+    },
+    async resolveReset(id, decisao, password, note) {
+      const reqs = loadJSON(LS_PW_LOCAL, []);
+      const p = reqs.find((x) => x.id === id);
+      check(p && p.status === 'pendente', 'Este pedido já foi resolvido.');
+      if (decisao === 'recusar') {
+        const me = read().find((x) => x.id === getUserId());
+        Object.assign(p, { status: 'recusado', note: note || '', resolvedAt: new Date().toISOString(), resolvedBy: me ? me.name : 'Administrador' });
+        saveJSON(LS_PW_LOCAL, reqs);
+        return { pedido: p };
+      }
+      const pw = decisao === 'padrao' ? SENHA_PADRAO : String(password || '');
+      check(pw.length >= minLen(), `A senha precisa ter pelo menos ${minLen()} caracteres.`);
+      return { user: await this._applyTemp(p.userId, pw, decisao, note) };
+    },
+    async resetUserPassword(id) { return this._applyTemp(id, SENHA_PADRAO, 'padrao'); },
     async saveConfig(values) {
       const before = cfg();
       const next = normalizeConfig({ ...before, ...values });
@@ -9085,7 +9625,7 @@ const Root = () => {
     if (!pinging) return;
     let alive = true;
     const timer = setTimeout(() => { if (alive) { setPingError('A planilha demorou para responder.'); setPinging(false); } }, 15000);
-    cloudApi.ping(cloudUrl)
+    cloudApi.pingShared(cloudUrl, 15000)
       .then((r) => { if (!alive) return; if (r.orgao) storeConfig({ ...loadJSON(LS.config, {}), 'sistema.orgao': r.orgao }); setPingError(r.configurada === false ? 'A planilha ainda não foi configurada: rode configurarPlanilha no Apps Script.' : ''); })
       .catch((e) => { if (alive) setPingError(describeFetchError(e)); })
       .finally(() => { clearTimeout(timer); if (alive) setPinging(false); });
@@ -9137,7 +9677,7 @@ const Root = () => {
 
   if (!session) {
     return shell(
-      <LoginScreen cloudUrl={cloudUrl} orgao={config['sistema.orgao']} notice={notice} notify={notify}
+      <LoginScreen backend={backend} cloudUrl={cloudUrl} orgao={config['sistema.orgao']} notice={notice} notify={notify}
         localNeedsSetup={!cloudUrl && backend.needsSetup && backend.needsSetup()}
         localProfiles={cloudUrl ? null : loadJSON(LS.users, []).filter((u) => u.active !== false).map((u) => ({ username: u.username, name: u.name, role: u.role }))}
         onLogin={async (u, p) => startSession(await backend.login(u, p))}
@@ -9259,6 +9799,17 @@ const App = ({ user, token, cloudUrl, config, backend, notify, onConfig, onUser,
   const canOperate = can(user, 'operate');
   const canLayout = can(user, 'layout');
   const canManage = can(user, 'manage');
+  const [pwPending, setPwPending] = useState(0);   // pedidos de nova senha aguardando (só administradores)
+  useEffect(() => {
+    // confere os pedidos de senha ao abrir; depois a consulta periódica (planilha) mantém o número em dia.
+    // No modo local não há consulta periódica ao servidor, então confere a cada 30 s.
+    if (!canManage || !backend || !backend.listResets) return;
+    const f = () => backend.listResets().then((l) => setPwPending(l.filter((p) => p.status === 'pendente').length)).catch(() => {});
+    f();
+    if (cloudUrl) return;
+    const t = setInterval(f, 30000);
+    return () => clearInterval(t);
+  }, [cloudUrl, canManage, backend]);
   const alertH = Number(config['operacao.alertaPermanenciaH']) || 10;
   const avisoDias = Number(config['controle.avisoVencimentoDias']) || 15;
   const exigir = !!config['controle.exigirAutorizacao'];
@@ -9434,6 +9985,10 @@ const App = ({ user, token, cloudUrl, config, backend, notify, onConfig, onUser,
     try {
       const r = await call('version', { since: seenVersionRef.current || versionRef.current, route: routeNow.current, device: window.innerWidth <= 1024 ? 'celular' : 'computador' });
       if (Array.isArray(r.online)) setOnline(r.online);
+      if (typeof r.senhas === 'number') setPwPending((prev) => {
+        if (r.senhas > prev && canManage) cbRef.current.notify(r.senhas === 1 ? 'Novo pedido de senha: veja em Usuários.' : `${r.senhas} pedidos de nova senha aguardando em Usuários.`, 'info');
+        return r.senhas;
+      });
       // alterações feitas por outras pessoas desde a última checagem
       const theirs = (r.changes || []).filter((c) => c.u !== user.username && c.v > seenVersionRef.current);
       seenVersionRef.current = Math.max(seenVersionRef.current || 0, Number(r.version) || 0, ...(r.changes || []).map((c) => c.v));
@@ -9982,7 +10537,11 @@ const App = ({ user, token, cloudUrl, config, backend, notify, onConfig, onUser,
   // vagas dentro de áreas em obras ganham inWorks (só para exibição; não vai para a planilha)
   const spots = useMemo(() => applyWorks(data.spots, data.environment), [data.spots, data.environment]);
   const alertNow = useNow(30000);
-  const alerts = useMemo(() => computeAlerts(data, config, alertNow), [data, config, alertNow]);
+  const alerts = useMemo(() => {
+    const list = computeAlerts(data, config, alertNow);
+    if (canManage && pwPending > 0) list.unshift({ id: 'senha-pedidos', level: 'alta', kind: 'senha', title: pwPending === 1 ? 'Pedido de nova senha' : 'Pedidos de nova senha', detail: `${pwPending} ${pwPending === 1 ? 'pessoa aguardando' : 'pessoas aguardando'} redefinição de senha` });
+    return list;
+  }, [data, config, alertNow, canManage, pwPending]);
   const highAlerts = alerts.filter((a) => a.level === 'alta').length;
   const openIncidents = data.incidents.filter((o) => o.status !== 'RESOLVIDA').length;
   const onAlertAction = (kind, a) => {
@@ -9993,6 +10552,7 @@ const App = ({ user, token, cloudUrl, config, backend, notify, onConfig, onUser,
     if (kind === 'report') actions.reportFor(findSpot(a.spotId));
     if (kind === 'incident') { setOpenIncidentId(a.incidentId); go('incidents'); }
     if (kind === 'auth') go('authorized');
+    if (kind === 'senha') go('users');
   };
   const BellBtn = ({ dark }) => (
     <button id="alerts-btn" onClick={() => setAlertsOpen(true)} title="Central de alertas" aria-label={`Central de alertas: ${alerts.length}`}
@@ -10012,7 +10572,7 @@ const App = ({ user, token, cloudUrl, config, backend, notify, onConfig, onUser,
         : { dot: 'bg-emerald-500', text: 'Sincronizado' };
   const initials = (user.name || user.username).split(' ').filter(Boolean).map((p) => p[0]).join('').slice(0, 2).toUpperCase();
 
-  const navBadge = { incidents: openIncidents };
+  const navBadge = { incidents: openIncidents, users: canManage ? pwPending : 0 };
   const NavBtn = ({ id, label, icon }) => (
     <button onClick={() => go(id)} title={label} className={`relative w-full flex items-center gap-4 ${expanded ? 'px-4 justify-start' : 'px-0 justify-center'} py-2.5 rounded-xl transition-all ${route === id ? 'bg-blue-600 text-white shadow-lg shadow-blue-900/50' : 'hover:bg-white/5 hover:text-white'}`}>
       <Icon name={icon} className="w-6 h-6 shrink-0" />{expanded && <span className="font-bold text-sm">{label}</span>}
@@ -10134,7 +10694,7 @@ const App = ({ user, token, cloudUrl, config, backend, notify, onConfig, onUser,
             {current[0] === 'list' && <ListView spots={spots} onSpotClick={actions.openSpot} onLocate={actions.locate} onToggleVerify={actions.toggleVerify} isAnonymized={anon} canOperate={canOperate} alertH={alertH}
               onBatchVerify={actions.batchVerify} onBatchExit={actions.batchExit} authorized={data.authorized} avisoDias={avisoDias} />}
             {current[0] === 'history' && <HistoryView history={history} onClearHistory={clearHistory} isAnonymized={anon} notify={notify} canClear={canManage} alertH={alertH} />}
-            {current[0] === 'users' && <UsersView backend={backend} currentUser={user} minLength={config['seguranca.senhaMinima']} isLocal={!cloudUrl} ask={ask} notify={notify} />}
+            {current[0] === 'users' && <UsersView backend={backend} currentUser={user} minLength={config['seguranca.senhaMinima']} isLocal={!cloudUrl} ask={ask} notify={notify} pwHint={pwPending} onPwPending={setPwPending} />}
             {current[0] === 'settings' && (
               <SettingsView config={config} isLocal={!cloudUrl} onSave={saveConfig} cloud={{ url: cloudUrl }} notify={notify}
                 sync={{ status: syncStatus, error: syncError, pending, lastSync, onSyncNow: () => (pending ? flush() : refresh(false)) }}
