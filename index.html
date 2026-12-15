@@ -154,10 +154,12 @@
  *  - Senhas são guardadas só como hash com sal; ninguém consegue lê-las.
  *  - Perfis: Administrador (tudo), Operador (entradas, saídas, validação,
  *    reservas) e Consultor (somente leitura).
- *  - "Esqueci minha senha": na tela de login a pessoa pede uma nova senha;
- *    o pedido aparece para os administradores (sino de alertas e tela
- *    Usuários), que redefinem para a senha padrão ou para outra senha.
- *    No login seguinte o sistema obriga a criar uma senha pessoal.
+ *  - "Esqueci minha senha": o sistema manda um código de 6 dígitos para o
+ *    e-mail do perfil (coluna "E-mail" da aba Usuários, ou cadastrado pela
+ *    própria pessoa no sistema). Com o código ela cria a senha nova na hora.
+ *    Na primeira publicação o Google pede autorização para enviar e-mails.
+ *  - Perfil sem e-mail: o pedido vai para os administradores (sino de alertas
+ *    e tela Usuários), que redefinem para a senha padrão ou outra senha.
  *  - Esqueceu a senha do admin? Na planilha, use o menu
  *    GABPark > Redefinir senha de um usuário (volta para 123456789).
  * ============================================================================
@@ -350,7 +352,8 @@ ESQUEMA[ABAS.USUARIOS] = [
   { key: 'lastLogin', label: 'Último acesso', type: 'date', width: 140 },
   { key: 'createdAt', label: 'Criado em', type: 'date', width: 140 },
   { key: 'salt', label: 'Sal (interno)', width: 60 },
-  { key: 'hash', label: 'Hash da senha (interno)', width: 60 }
+  { key: 'hash', label: 'Hash da senha (interno)', width: 60 },
+  { key: 'email', label: 'E-mail', width: 220 } // no fim: abas antigas ganham a coluna sem mexer nas outras
 ];
 ESQUEMA[ABAS.LOG] = [
   { key: 'when', label: 'Data/Hora', type: 'date', width: 140 },
@@ -418,7 +421,7 @@ function doPost(e) {
       // antes do lock da requisição; uma falha aqui nunca impede o login
       try { garantirSenhaPadrao_(); } catch (eReset) { console.error('Reset de senhas: ' + mensagem_(eReset)); }
     }
-    const escreve = ['login', 'sync', 'changePassword', 'users.save', 'users.delete', 'users.resetPassword', 'config.save', 'logout', 'senha.pedir', 'senha.resolver'].indexOf(acao) >= 0;
+    const escreve = ['login', 'sync', 'changePassword', 'users.save', 'users.delete', 'users.resetPassword', 'config.save', 'logout', 'senha.pedir', 'senha.resolver', 'senha.codigo', 'senha.redefinir', 'me.email'].indexOf(acao) >= 0;
     if (escreve) {
       lock = LockService.getScriptLock();
       lock.waitLock(25000);
@@ -426,6 +429,8 @@ function doPost(e) {
     if (acao === 'login') return json_(login_(req));
     if (acao === 'senha.pedir') return json_(pedirSenha_(req));
     if (acao === 'senha.status') return json_(statusPedidoSenha_(req));
+    if (acao === 'senha.codigo') return json_(enviarCodigoSenha_(req));
+    if (acao === 'senha.redefinir') return json_(redefinirSenhaComCodigo_(req));
 
     const usuario = sessao_(req.session);
     if (usuario.mustChange && ['me', 'logout', 'changePassword'].indexOf(acao) < 0) {
@@ -446,6 +451,8 @@ function doPost(e) {
         return json_(sincronizar_(req, usuario));
       case 'changePassword':
         return json_(trocarSenha_(req, usuario));
+      case 'me.email':
+        return json_(salvarMeuEmail_(req, usuario));
       case 'users.list':
         exigirAdmin_(usuario);
         return json_({ ok: true, users: lerUsuarios_().map(usuarioPublico_) });
@@ -552,6 +559,7 @@ function trocarSenha_(req, usuario) {
   const cfg = lerConfig_();
   if (hashSenha_(String(req.current || ''), usuario.salt) !== usuario.hash) throw erro_('A senha atual está incorreta.');
   validarSenha_(req.next, cfg);
+  if (req.email !== undefined && req.email !== null) usuario.email = normalizarEmail_(req.email);
   usuario.salt = gerarSal_();
   usuario.hash = hashSenha_(String(req.next), usuario.salt);
   usuario.mustChange = false;
@@ -579,6 +587,7 @@ function salvarUsuario_(req, admin) {
   u.role = dados.role;
   u.active = dados.active !== false;
   u.mustChange = !!dados.mustChange;
+  if (dados.email !== undefined) u.email = normalizarEmail_(dados.email);
 
   if (existente && existente.id === admin.id && (!u.active || u.role !== 'admin')) {
     throw erro_('Você não pode remover o próprio acesso de administrador.');
@@ -600,6 +609,185 @@ function salvarUsuario_(req, admin) {
   registrarLog_(admin.username, existente ? 'Usuário alterado' : 'Usuário criado',
     u.username + ' (' + PERFIS[u.role] + (u.active ? '' : ', inativo') + (dados.password ? ', senha definida' : '') + ')');
   incrementarVersao_();
+  return { ok: true, user: usuarioPublico_(u) };
+}
+
+/* ---------------------------------------------------------------------------
+ *  RECUPERAÇÃO DE SENHA POR E-MAIL
+ *  "Esqueci minha senha" envia um código de 6 dígitos para o e-mail do perfil
+ *  (válido por 15 minutos, 5 tentativas). Com o código a pessoa cria a senha
+ *  nova ali mesmo. Perfil sem e-mail (ou e-mail que falhou) cai no pedido aos
+ *  administradores.
+ *  Na primeira publicação com este recurso o Google pede para autorizar o
+ *  envio de e-mails em seu nome: aceite.
+ * ------------------------------------------------------------------------- */
+const CODIGO_VALIDADE_MIN = 15;
+const CODIGO_TENTATIVAS = 5;
+const PREFIXO_CODIGO = 'PCOD_';
+let __cabecalhoEmailOk = false;
+
+/** A coluna "E-mail" fica no fim da aba Usuários; cria o título se a aba é antiga. */
+function garantirColunaEmail_() {
+  if (__cabecalhoEmailOk) return;
+  const sh = SpreadsheetApp.getActive().getSheetByName(ABAS.USUARIOS);
+  if (!sh) return;
+  const col = indiceColuna_(ABAS.USUARIOS, 'email') + 1;
+  const atual = sh.getRange(1, col).getValue();
+  if (atual !== 'E-mail') {
+    sh.getRange(1, col).setValue('E-mail');
+    try { cabecalhoTabela_(sh.getRange(1, col), null); } catch (e) { /* só formatação */ }
+    try { sh.setColumnWidth(col, 220); } catch (e) { /* ok */ }
+  }
+  __cabecalhoEmailOk = true;
+}
+
+function emailValido_(e) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(String(e || ''));
+}
+
+function normalizarEmail_(e) {
+  const s = String(e || '').trim().toLowerCase();
+  if (s && !emailValido_(s)) throw erro_('E-mail inválido: confira o endereço.');
+  return s.slice(0, 120);
+}
+
+/** a***@gmail.com — mostra só o suficiente para a pessoa reconhecer o endereço. */
+function mascararEmail_(e) {
+  const p = String(e).split('@');
+  const nome = p[0];
+  const vis = nome.length <= 2 ? nome[0] : nome.slice(0, 2);
+  return vis + '•••@' + p[1];
+}
+
+function hashCodigo_(codigo, userId) {
+  return hashSenha_(String(codigo), 'cod:' + userId);
+}
+
+function lerCodigo_(userId) {
+  const raw = PropertiesService.getScriptProperties().getProperty(PREFIXO_CODIGO + userId);
+  try { return raw ? JSON.parse(raw) : null; } catch (e) { return null; }
+}
+
+function emailBase_(titulo, corpo) {
+  const orgao = lerConfig_()['sistema.orgao'] || '';
+  return '<div style="font-family:Arial,Helvetica,sans-serif;max-width:480px;margin:0 auto;color:#1e293b">' +
+    '<div style="background:#0f2a4a;color:#fff;padding:18px 24px;border-radius:12px 12px 0 0">' +
+    '<span style="font-size:22px;font-weight:900">GAB<span style="color:#34d399">Park</span></span>' +
+    (orgao ? '<div style="font-size:12px;opacity:.75;margin-top:2px">' + escaparHtml_(orgao) + '</div>' : '') + '</div>' +
+    '<div style="border:1px solid #e2e8f0;border-top:0;padding:24px;border-radius:0 0 12px 12px">' +
+    '<h2 style="margin:0 0 12px;font-size:18px">' + titulo + '</h2>' + corpo +
+    '<p style="font-size:12px;color:#64748b;margin-top:24px">Mensagem automática do GABPark. Não responda este e-mail.</p></div></div>';
+}
+
+function escaparHtml_(s) {
+  return String(s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; });
+}
+
+/** Pública: "Esqueci minha senha" — manda o código para o e-mail do perfil. */
+function enviarCodigoSenha_(req) {
+  const nome = normalizarUsuario_(req.username);
+  const u = lerUsuarios_().filter(function (x) { return x.username === nome && x.active; })[0];
+  if (!u) throw erro_('Perfil não encontrado ou inativo. Fale com um administrador.');
+  if (!emailValido_(u.email)) {
+    const r = pedirSenha_({ username: nome, message: req.message || 'Perfil sem e-mail cadastrado', device: req.device });
+    return { ok: true, modo: 'admin', motivo: 'sem-email', pedido: r.pedido };
+  }
+  const cache = CacheService.getScriptCache();
+  if (cache.get('pcod_t_' + u.id)) throw erro_('Um código acabou de ser enviado. Aguarde 1 minuto para pedir outro.', 'espera');
+  const n = Number(cache.get('pcod_n_' + u.id) || 0);
+  if (n >= 5) throw erro_('Muitos códigos pedidos na última hora. Tente mais tarde ou fale com um administrador.', 'limite');
+
+  const codigo = String(100000 + Math.floor(Math.random() * 900000));
+  const reg = { hash: hashCodigo_(codigo, u.id), exp: Date.now() + CODIGO_VALIDADE_MIN * 60000, tentativas: 0 };
+  PropertiesService.getScriptProperties().setProperty(PREFIXO_CODIGO + u.id, JSON.stringify(reg));
+  try {
+    MailApp.sendEmail({
+      to: u.email,
+      subject: 'GABPark: código ' + codigo + ' para criar sua senha nova',
+      name: 'GABPark',
+      htmlBody: emailBase_('Olá, ' + escaparHtml_(String(u.name || u.username).split(' ')[0]) + '!',
+        '<p style="margin:0 0 16px">Recebemos um pedido para trocar a senha do perfil <b>' + escaparHtml_(u.username) + '</b>. Digite este código na tela de login:</p>' +
+        '<div style="font-size:34px;font-weight:900;letter-spacing:8px;text-align:center;background:#f1f5f9;border-radius:12px;padding:16px;margin:0 0 16px">' + codigo + '</div>' +
+        '<p style="margin:0;font-size:14px">O código vale por ' + CODIGO_VALIDADE_MIN + ' minutos e só pode ser usado uma vez.</p>' +
+        '<p style="margin:8px 0 0;font-size:14px;color:#64748b">Se não foi você, ignore este e-mail: sua senha atual continua valendo.</p>')
+    });
+  } catch (e) {
+    PropertiesService.getScriptProperties().deleteProperty(PREFIXO_CODIGO + u.id);
+    console.error('Falha ao enviar e-mail: ' + mensagem_(e));
+    const r = pedirSenha_({ username: nome, message: 'Não foi possível enviar o e-mail de recuperação', device: req.device });
+    return { ok: true, modo: 'admin', motivo: 'falha-email', pedido: r.pedido };
+  }
+  cache.put('pcod_t_' + u.id, '1', 60);
+  cache.put('pcod_n_' + u.id, String(n + 1), 3600);
+  registrarLog_(u.username, 'Código de senha enviado', 'Para ' + mascararEmail_(u.email));
+  return { ok: true, modo: 'email', destino: mascararEmail_(u.email), validadeMin: CODIGO_VALIDADE_MIN };
+}
+
+/** Pública: confere o código e grava a senha nova escolhida pela pessoa. */
+function redefinirSenhaComCodigo_(req) {
+  const nome = normalizarUsuario_(req.username);
+  const u = lerUsuarios_().filter(function (x) { return x.username === nome && x.active; })[0];
+  if (!u) throw erro_('Perfil não encontrado ou inativo.');
+  const props = PropertiesService.getScriptProperties();
+  const reg = lerCodigo_(u.id);
+  if (!reg || reg.exp < Date.now()) {
+    props.deleteProperty(PREFIXO_CODIGO + u.id);
+    throw erro_('Este código expirou ou já foi usado. Peça um código novo.', 'codigo-expirado');
+  }
+  const codigo = String(req.codigo || '').replace(/\D/g, '');
+  if (hashCodigo_(codigo, u.id) !== reg.hash) {
+    reg.tentativas = (reg.tentativas || 0) + 1;
+    if (reg.tentativas >= CODIGO_TENTATIVAS) {
+      props.deleteProperty(PREFIXO_CODIGO + u.id);
+      registrarLog_(u.username, 'Código de senha bloqueado', CODIGO_TENTATIVAS + ' tentativas erradas');
+      throw erro_('Código errado ' + CODIGO_TENTATIVAS + ' vezes. Peça um código novo.', 'codigo-expirado');
+    }
+    props.setProperty(PREFIXO_CODIGO + u.id, JSON.stringify(reg));
+    const resta = CODIGO_TENTATIVAS - reg.tentativas;
+    throw erro_('Código incorreto. ' + (resta === 1 ? 'Resta 1 tentativa.' : 'Restam ' + resta + ' tentativas.'), 'codigo');
+  }
+  validarSenha_(String(req.password || ''), lerConfig_());
+  if (String(req.password) === SENHA_PADRAO) throw erro_('Escolha uma senha diferente da senha padrão do sistema.');
+  u.salt = gerarSal_();
+  u.hash = hashSenha_(String(req.password), u.salt);
+  u.mustChange = false;
+  gravarUsuario_(u);
+  props.deleteProperty(PREFIXO_CODIGO + u.id);
+  encerrarSessoesDoUsuario_(u.id, null);
+  CacheService.getScriptCache().remove('falhas_' + u.username);
+  fecharPedidosDoUsuario_(u.id, { username: u.username, name: 'O próprio usuário (por e-mail)' }, 'email');
+  registrarLog_(u.username, 'Senha trocada por e-mail', 'Código conferido');
+  try {
+    MailApp.sendEmail({
+      to: u.email, name: 'GABPark', subject: 'GABPark: sua senha foi alterada',
+      htmlBody: emailBase_('Senha alterada', '<p style="margin:0;font-size:14px">A senha do perfil <b>' + escaparHtml_(u.username) + '</b> foi trocada agora, ' +
+        Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "dd/MM/yyyy 'às' HH:mm") + '.</p>' +
+        '<p style="margin:8px 0 0;font-size:14px">Se não foi você, avise um administrador imediatamente.</p>')
+    });
+  } catch (e) { /* aviso opcional */ }
+  return { ok: true };
+}
+
+/**
+ * Rode UMA vez no editor (Executar > testarEnvioDeEmail) depois de colar esta
+ * versão: o Google pede a autorização de envio de e-mails e chega um e-mail de
+ * teste na conta dona do script. Também fica no menu GABPark da planilha.
+ */
+function testarEnvioDeEmail() {
+  const para = Session.getEffectiveUser().getEmail();
+  MailApp.sendEmail({ to: para, name: 'GABPark', subject: 'GABPark: envio de e-mails funcionando',
+    htmlBody: emailBase_('Tudo certo!', '<p style="margin:0;font-size:14px">O "Esqueci minha senha" já pode mandar códigos por e-mail. Cota de hoje restante: ' + MailApp.getRemainingDailyQuota() + ' e-mails.</p>') });
+  try { avisar_('GABPark', 'E-mail de teste enviado para ' + para + '.'); } catch (e) { console.log('E-mail de teste enviado para ' + para); }
+}
+
+/** Logado: a própria pessoa cadastra ou troca o e-mail de recuperação. */
+function salvarMeuEmail_(req, usuario) {
+  const email = normalizarEmail_(req.email);
+  const todos = lerUsuarios_();
+  const u = todos.filter(function (x) { return x.id === usuario.id; })[0];
+  u.email = email;
+  gravarUsuario_(u);
+  registrarLog_(u.username, 'E-mail de recuperação', email ? mascararEmail_(email) : 'removido');
   return { ok: true, user: usuarioPublico_(u) };
 }
 
@@ -764,11 +952,12 @@ function lerUsuarios_() {
 }
 
 function gravarUsuario_(u) {
+  garantirColunaEmail_();
   upsert_(ABAS.USUARIOS, u, novoCtx_(''), {});
 }
 
 function usuarioPublico_(u) {
-  return { id: u.id, username: u.username, name: u.name, role: u.role, active: u.active, mustChange: !!u.mustChange, lastLogin: u.lastLogin || null, createdAt: u.createdAt || null };
+  return { id: u.id, username: u.username, name: u.name, email: u.email || '', role: u.role, active: u.active, mustChange: !!u.mustChange, lastLogin: u.lastLogin || null, createdAt: u.createdAt || null };
 }
 
 function contarAdmins_(todos) {
@@ -2282,6 +2471,7 @@ function onOpen() {
     .addItem('Recriar painéis, relatórios e separadores', 'recriarPaineis')
     .addItem('Redefinir senha de um usuário', 'redefinirSenhaPeloMenu')
     .addItem('Redefinir TODAS as senhas para 123456789', 'redefinirTodasAsSenhas')
+    .addItem('Testar envio de e-mail (recuperação de senha)', 'testarEnvioDeEmail')
     .addItem('Encerrar todas as sessões', 'encerrarTodasSessoes')
     .addSeparator()
     .addItem('Arquivar histórico antigo agora', 'arquivarAntigos')
@@ -5070,6 +5260,7 @@ const ICONS = {
   trash: 'M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16',
   search: 'M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z',
   chevronRight: 'M9 5l7 7-7 7',
+  mail: 'M3 8l7.89 5.26a2 2 0 002.22 0L21 8M5 19h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z',
   key: 'M15 7a2 2 0 012 2m4 0a6 6 0 01-7.743 5.743L11 17H9v2H7v2H4a1 1 0 01-1-1v-2.586a1 1 0 01.293-.707l5.964-5.964A6 6 0 1121 9z',
   eye: 'M15 12a3 3 0 11-6 0 3 3 0 016 0zM2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z',
   eyeOff: 'M13.875 18.825A10.05 10.05 0 0112 19c-4.478 0-8.268-2.943-9.543-7a9.97 9.97 0 011.563-3.029m5.858.908a3 3 0 114.243 4.243M9.878 9.878l4.242 4.242M9.88 9.88l-3.29-3.29m7.532 7.532l3.29 3.29M3 3l3.59 3.59m0 0A9.953 9.953 0 0112 5c4.478 0 8.268 2.943 9.543 7a10.025 10.025 0 01-4.132 5.411m0 0L21 21',
@@ -6784,42 +6975,130 @@ const savePwReq = (username, req) => {
   } catch (e) { /* ok */ }
 };
 
-const ForgotPasswordModal = ({ profile, backend, onClose, onSent }) => {
+const ForgotPasswordModal = ({ profile, backend, minLength = 6, onClose, onSent, onDone }) => {
+  const byEmail = !!(backend && backend.requestCode);
+  const [step, setStep] = useState(byEmail ? 'start' : 'admin');   // start | code | admin
   const [message, setMessage] = useState('');
+  const [dest, setDest] = useState('');
+  const [f, setF] = useState({ codigo: '', next: '', confirm: '' });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const send = async (e) => {
+  const [info, setInfo] = useState('');
+  const [wait, setWait] = useState(0);
+  useEffect(() => { if (wait <= 0) return; const t = setTimeout(() => setWait(wait - 1), 1000); return () => clearTimeout(t); }, [wait]);
+  const set = (k) => (e) => { setF({ ...f, [k]: k === 'codigo' ? e.target.value.replace(/\D/g, '').slice(0, 6) : e.target.value }); setError(''); };
+
+  const toAdmin = (pedido, motivo) => {
+    savePwReq(profile.username, { id: pedido.id, createdAt: pedido.createdAt });
+    onSent(pedido, motivo);
+  };
+  const sendCode = async () => {
+    setBusy(true); setError(''); setInfo('');
+    try {
+      const r = await backend.requestCode(profile.username, message);
+      if (r.modo === 'admin') { toAdmin(r.pedido, r.motivo); return; }
+      setDest(r.destino); setStep('code'); setWait(60);
+      if (step === 'code') setInfo('Código novo enviado. O anterior deixou de valer.');
+    } catch (err) {
+      setError(describeFetchError(err));
+    }
+    setBusy(false);
+  };
+  const sendAdmin = async (e) => {
+    if (e) e.preventDefault();
+    setBusy(true); setError('');
+    try { toAdmin(await backend.requestReset(profile.username, message)); }
+    catch (err) { setError(describeFetchError(err)); setBusy(false); }
+  };
+  const confirmCode = async (e) => {
     e.preventDefault();
+    if (f.codigo.length !== 6) { setError('Digite os 6 números do código.'); return; }
+    if (f.next.length < minLength) { setError(`A senha nova precisa ter pelo menos ${minLength} caracteres.`); return; }
+    if (f.next !== f.confirm) { setError('A confirmação não confere com a senha nova.'); return; }
+    if (f.next === SENHA_PADRAO) { setError('Escolha uma senha diferente da senha padrão do sistema.'); return; }
     setBusy(true); setError('');
     try {
-      const pedido = await backend.requestReset(profile.username, message);
-      savePwReq(profile.username, { id: pedido.id, createdAt: pedido.createdAt });
-      onSent(pedido);
-    } catch (err) { setError(describeFetchError(err)); setBusy(false); }
+      await backend.resetWithCode(profile.username, f.codigo, f.next);
+      savePwReq(profile.username, null);
+      onDone(f.next);
+    } catch (err) {
+      setError(describeFetchError(err));
+      if (err.code === 'codigo-expirado') setF((x) => ({ ...x, codigo: '' }));
+      setBusy(false);
+    }
   };
+
+  const head = (
+    <div className="flex items-start gap-4">
+      <div className="p-3 rounded-2xl bg-amber-100 text-amber-700 shrink-0"><Icon name={step === 'code' ? 'mail' : 'key'} className="w-6 h-6" /></div>
+      <div className="min-w-0">
+        <h3 className="text-lg font-black text-slate-900">{step === 'code' ? 'Confira seu e-mail' : 'Esqueci minha senha'}</h3>
+        <p className="text-sm text-slate-500 mt-1">
+          {step === 'start' && 'Vamos mandar um código de 6 números para o e-mail cadastrado neste perfil. Com ele você cria a senha nova aqui mesmo.'}
+          {step === 'code' && <>Enviamos um código para <b className="text-slate-700 whitespace-nowrap">{dest}</b>. Ele vale por 15 minutos. Se não chegar, olhe a caixa de spam.</>}
+          {step === 'admin' && 'O pedido vai para os administradores do sistema. Quando um deles redefinir sua senha, esta tela avisa.'}
+        </p>
+      </div>
+    </div>
+  );
+  const who = (
+    <div className="flex items-center gap-3 p-3 rounded-xl border border-slate-200 bg-slate-50">
+      <ProfileAvatar p={profile} />
+      <div className="min-w-0"><p className="text-sm font-black text-slate-800 truncate">{profile.name || profile.username}</p><p className="text-xs font-bold text-slate-500">{ROLE_LABEL[profile.role] || profile.username}</p></div>
+    </div>
+  );
+  const btnPrimary = 'px-5 py-2.5 rounded-xl bg-[#0f2a4a] hover:bg-[#163a63] disabled:opacity-60 text-white font-black text-sm';
+  const btnGhost = 'px-5 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-sm';
+
   return (
     <Modal onClose={onClose} maxW="max-w-md" z="z-[660]">
-      <form id="forgot-form" onSubmit={send} className="p-6 space-y-4">
-        <div className="flex items-start gap-4">
-          <div className="p-3 rounded-2xl bg-amber-100 text-amber-700 shrink-0"><Icon name="key" className="w-6 h-6" /></div>
-          <div>
-            <h3 className="text-lg font-black text-slate-900">Esqueci minha senha</h3>
-            <p className="text-sm text-slate-500 mt-1">O pedido vai para os administradores do sistema. Quando um deles redefinir sua senha, esta tela avisa, e no primeiro acesso você cria uma senha nova.</p>
+      {step === 'start' && (
+        <div id="forgot-form" className="p-6 space-y-4">
+          {head}{who}
+          {error && <p role="alert" className="text-sm font-bold text-rose-600">{error}</p>}
+          <div className="flex flex-col-reverse sm:flex-row gap-3 sm:justify-between sm:items-center pt-1">
+            <button type="button" onClick={() => { setStep('admin'); setError(''); }} className="text-xs font-bold text-slate-500 hover:text-slate-700 text-left">Não tenho acesso a esse e-mail</button>
+            <div className="flex gap-3 justify-end">
+              <button type="button" onClick={onClose} className={btnGhost}>Cancelar</button>
+              <button type="button" id="forgot-send" disabled={busy} onClick={sendCode} className={btnPrimary}>{busy ? 'Enviando…' : 'Enviar código'}</button>
+            </div>
           </div>
         </div>
-        <div className="flex items-center gap-3 p-3 rounded-xl border border-slate-200 bg-slate-50">
-          <ProfileAvatar p={profile} />
-          <div className="min-w-0"><p className="text-sm font-black text-slate-800 truncate">{profile.name || profile.username}</p><p className="text-xs font-bold text-slate-500">{ROLE_LABEL[profile.role] || profile.username}</p></div>
-        </div>
-        <Field label="Recado para o administrador (opcional)">
-          <textarea id="forgot-msg" value={message} onChange={(e) => setMessage(e.target.value.slice(0, 200))} rows={2} className={`${inputCls} resize-none`} placeholder="Ex.: estou na recepção, ramal 2345" />
-        </Field>
-        {error && <p role="alert" className="text-sm font-bold text-rose-600">{error}</p>}
-        <div className="flex gap-3 justify-end pt-1">
-          <button type="button" onClick={onClose} className="px-5 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-sm">Cancelar</button>
-          <button type="submit" disabled={busy} className="px-5 py-2.5 rounded-xl bg-[#0f2a4a] hover:bg-[#163a63] disabled:opacity-60 text-white font-black text-sm">{busy ? 'Enviando…' : 'Enviar pedido'}</button>
-        </div>
-      </form>
+      )}
+      {step === 'code' && (
+        <form id="forgot-code-form" onSubmit={confirmCode} className="p-6 space-y-4">
+          {head}
+          {info && <p className="text-xs font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">{info}</p>}
+          <Field label="Código recebido">
+            <input id="fc-code" value={f.codigo} onChange={set('codigo')} inputMode="numeric" autoComplete="one-time-code" autoFocus
+              className={`${inputCls} text-center font-mono text-2xl tracking-[0.5em]`} placeholder="000000" aria-label="Código de 6 números" />
+          </Field>
+          <Field label={`Senha nova (mínimo ${minLength})`}><PasswordInput id="fc-new" value={f.next} onChange={set('next')} autoComplete="new-password" /></Field>
+          <Field label="Confirme a senha nova"><PasswordInput id="fc-conf" value={f.confirm} onChange={set('confirm')} autoComplete="new-password" /></Field>
+          {error && <p role="alert" className="text-sm font-bold text-rose-600">{error}</p>}
+          <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs font-bold">
+            <button type="button" disabled={wait > 0 || busy} onClick={sendCode} className="text-blue-700 hover:text-blue-900 disabled:text-slate-400">{wait > 0 ? `Reenviar código em ${wait} s` : 'Reenviar código'}</button>
+            <button type="button" onClick={() => { setStep('admin'); setError(''); }} className="text-slate-500 hover:text-slate-700">Não recebi: pedir ao administrador</button>
+          </div>
+          <div className="flex gap-3 justify-end pt-1">
+            <button type="button" onClick={onClose} className={btnGhost}>Cancelar</button>
+            <button type="submit" disabled={busy} className={btnPrimary}>{busy ? 'Salvando…' : 'Criar senha e entrar'}</button>
+          </div>
+        </form>
+      )}
+      {step === 'admin' && (
+        <form id="forgot-admin-form" onSubmit={sendAdmin} className="p-6 space-y-4">
+          {head}{who}
+          <Field label="Recado para o administrador (opcional)">
+            <textarea id="forgot-msg" value={message} onChange={(e) => setMessage(e.target.value.slice(0, 200))} rows={2} className={`${inputCls} resize-none`} placeholder="Ex.: estou na recepção, ramal 2345" />
+          </Field>
+          {error && <p role="alert" className="text-sm font-bold text-rose-600">{error}</p>}
+          <div className="flex gap-3 justify-end pt-1">
+            {byEmail ? <button type="button" onClick={() => { setStep('start'); setError(''); }} className={btnGhost}>Voltar</button> : <button type="button" onClick={onClose} className={btnGhost}>Cancelar</button>}
+            <button type="submit" disabled={busy} className={btnPrimary}>{busy ? 'Enviando…' : 'Enviar pedido'}</button>
+          </div>
+        </form>
+      )}
     </Modal>
   );
 };
@@ -6882,7 +7161,7 @@ const PwRequestBanner = ({ req, onUsePadrao, onRefresh, onDismiss }) => {
   );
 };
 
-const LoginScreen = ({ backend, cloudUrl, orgao, localNeedsSetup, localProfiles, onLogin, onCreateLocalAdmin, onConnect, onDisconnect, notice, notify }) => {
+const LoginScreen = ({ backend, minLength = 6, cloudUrl, orgao, localNeedsSetup, localProfiles, onLogin, onCreateLocalAdmin, onConnect, onDisconnect, notice, notify }) => {
   const [form, setForm] = useState({ username: '', password: '', name: '', confirm: '' });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -7069,13 +7348,22 @@ const LoginScreen = ({ backend, cloudUrl, orgao, localNeedsSetup, localProfiles,
         </section>
       </div>
       {forgotOpen && (
-        <ForgotPasswordModal backend={backend}
+        <ForgotPasswordModal backend={backend} minLength={minLength}
           profile={picked || { username: String(form.username).trim().toLowerCase(), name: String(form.username).trim() }}
           onClose={() => setForgotOpen(false)}
-          onSent={(p) => {
+          onDone={async (pw) => {
+            setForgotOpen(false); setError('');
+            notify && notify('Senha nova criada. Entrando…', 'success');
+            setBusy(true);
+            try { await onLogin(form.username, pw); }
+            catch (err) { setError(describeFetchError(err)); setBusy(false); }
+          }}
+          onSent={(p, motivo) => {
             setForgotOpen(false);
             setError('');
-            notify && notify('Pedido enviado aos administradores.', 'success');
+            notify && notify(motivo === 'sem-email' ? 'Este perfil não tem e-mail cadastrado: o pedido foi para os administradores.'
+              : motivo === 'falha-email' ? 'Não deu para enviar o e-mail agora: o pedido foi para os administradores.'
+              : 'Pedido enviado aos administradores.', motivo ? 'info' : 'success');
             if (picked) setPwReq(p);
             else { const u = String(form.username).trim().toLowerCase(); setPicked(profiles.find((x) => x.username === u) || { username: u, name: u, role: '' }); }
           }} />
@@ -7091,8 +7379,35 @@ const LoginScreen = ({ backend, cloudUrl, orgao, localNeedsSetup, localProfiles,
 /* =============================================================================
  *  TROCA DE SENHA
  * ========================================================================== */
-const ChangePasswordModal = ({ forced, user, minLength = 6, onSubmit, onClose, onLogout }) => {
-  const [f, setF] = useState({ current: '', next: '', confirm: '' });
+/** E-mail de recuperação da própria pessoa (janela "Trocar senha"). */
+const RecoveryEmailBox = ({ user, onSaveEmail }) => {
+  const [email, setEmail] = useState(user.email || '');
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState(null);
+  const dirty = email.trim().toLowerCase() !== (user.email || '');
+  const save = async () => {
+    const e = email.trim().toLowerCase();
+    if (e && !EMAIL_RE.test(e)) { setMsg({ err: true, t: 'E-mail inválido: confira o endereço.' }); return; }
+    setBusy(true); setMsg(null);
+    try { await onSaveEmail(e); setMsg({ t: e ? 'E-mail salvo. É para ele que vai o código do "Esqueci minha senha".' : 'E-mail removido.' }); }
+    catch (err) { setMsg({ err: true, t: describeFetchError(err) }); }
+    setBusy(false);
+  };
+  return (
+    <div id="recovery-email" className="border-t border-slate-200 px-6 py-5 space-y-2 bg-slate-50/70">
+      <p className="text-xs font-black text-slate-700 uppercase tracking-wider flex items-center gap-2"><Icon name="mail" className="w-4 h-4" />E-mail para recuperar a senha</p>
+      <div className="flex gap-2">
+        <input id="me-email" type="email" inputMode="email" value={email} onChange={(e) => { setEmail(e.target.value); setMsg(null); }} className={inputCls} autoCapitalize="none" spellCheck="false" placeholder="nome@exemplo.com" aria-label="E-mail para recuperar a senha" />
+        <button type="button" onClick={save} disabled={busy || !dirty} className="px-4 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 disabled:opacity-50 text-xs font-black text-slate-700 shrink-0">{busy ? 'Salvando…' : 'Salvar'}</button>
+      </div>
+      {msg ? <p className={`text-xs font-bold ${msg.err ? 'text-rose-600' : 'text-emerald-700'}`}>{msg.t}</p>
+        : !user.email && <p className="text-xs font-bold text-amber-700">Sem e-mail cadastrado, só um administrador consegue redefinir sua senha.</p>}
+    </div>
+  );
+};
+
+const ChangePasswordModal = ({ forced, user, minLength = 6, onSubmit, onSaveEmail, onClose, onLogout }) => {
+  const [f, setF] = useState({ current: '', next: '', confirm: '', email: user.email || '' });
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const set = (k) => (e) => { setF({ ...f, [k]: e.target.value }); setError(''); };
@@ -7101,8 +7416,9 @@ const ChangePasswordModal = ({ forced, user, minLength = 6, onSubmit, onClose, o
     if (f.next.length < minLength) { setError(`A senha nova precisa ter pelo menos ${minLength} caracteres.`); return; }
     if (f.next !== f.confirm) { setError('A confirmação não confere com a senha nova.'); return; }
     if (f.next === f.current) { setError('A senha nova precisa ser diferente da atual.'); return; }
+    if (forced && f.email.trim() && !EMAIL_RE.test(f.email.trim())) { setError('E-mail inválido: confira o endereço.'); return; }
     setBusy(true);
-    try { await onSubmit(f.current, f.next); } catch (err) { setError(describeFetchError(err)); setBusy(false); }
+    try { await onSubmit(f.current, f.next, forced ? f.email.trim().toLowerCase() : undefined); } catch (err) { setError(describeFetchError(err)); setBusy(false); }
   };
   return (
     <Modal onClose={forced ? null : onClose} maxW="max-w-md" z="z-[660]">
@@ -7117,6 +7433,12 @@ const ChangePasswordModal = ({ forced, user, minLength = 6, onSubmit, onClose, o
         <Field label={forced ? 'Senha provisória' : 'Senha atual'}><PasswordInput id="cp-cur" value={f.current} onChange={set('current')} autoComplete="current-password" autoFocus /></Field>
         <Field label={`Senha nova (mínimo ${minLength})`}><PasswordInput id="cp-new" value={f.next} onChange={set('next')} autoComplete="new-password" /></Field>
         <Field label="Confirme a senha nova"><PasswordInput id="cp-conf" value={f.confirm} onChange={set('confirm')} autoComplete="new-password" /></Field>
+        {forced && (
+          <Field label="Seu e-mail (para recuperar a senha)">
+            <input id="cp-email" type="email" inputMode="email" value={f.email} onChange={set('email')} className={inputCls} autoCapitalize="none" spellCheck="false" placeholder="nome@exemplo.com" />
+            <span className="block text-xs text-slate-500 mt-1">Se esquecer a senha, o código para criar outra chega neste e-mail.</span>
+          </Field>
+        )}
         {error && <p role="alert" className="text-sm font-bold text-rose-600">{error}</p>}
         <div className="flex gap-3 justify-end pt-2">
           {forced ? <button type="button" onClick={onLogout} className="px-5 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-sm">Sair</button>
@@ -7124,6 +7446,7 @@ const ChangePasswordModal = ({ forced, user, minLength = 6, onSubmit, onClose, o
           <button type="submit" disabled={busy} className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-black text-sm">{busy ? 'Salvando…' : 'Salvar senha'}</button>
         </div>
       </form>
+      {!forced && onSaveEmail && <RecoveryEmailBox user={user} onSaveEmail={onSaveEmail} />}
     </Modal>
   );
 };
@@ -7361,7 +7684,7 @@ const SettingsView = ({ config, isLocal, onSave, cloud, sync, onOpenConnection, 
  * ========================================================================== */
 const UserModal = ({ user, minLength, onSave, onClose }) => {
   const isNew = !user.id;
-  const [f, setF] = useState({ username: user.username || '', name: user.name || '', role: user.role || 'operador', active: user.active !== false, mustChange: isNew ? false : !!user.mustChange, password: isNew ? '123456789' : '' });
+  const [f, setF] = useState({ username: user.username || '', name: user.name || '', email: user.email || '', role: user.role || 'operador', active: user.active !== false, mustChange: isNew ? false : !!user.mustChange, password: isNew ? '123456789' : '' });
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const set = (k, v) => { setF({ ...f, [k]: v }); setError(''); };
@@ -7373,9 +7696,10 @@ const UserModal = ({ user, minLength, onSave, onClose }) => {
   const submit = async (e) => {
     e.preventDefault();
     if (!/^[a-z0-9._-]{3,30}$/.test(f.username.trim().toLowerCase())) { setError('Usuário: de 3 a 30 caracteres, letras sem acento, números, ponto, hífen ou sublinhado.'); return; }
+    if (f.email.trim() && !EMAIL_RE.test(f.email.trim())) { setError('E-mail inválido: confira o endereço.'); return; }
     if ((isNew || f.password) && f.password.length < minLength) { setError(`A senha precisa ter pelo menos ${minLength} caracteres.`); return; }
     setBusy(true);
-    try { await onSave({ ...user, ...f, username: f.username.trim().toLowerCase(), password: f.password || undefined }); }
+    try { await onSave({ ...user, ...f, username: f.username.trim().toLowerCase(), email: f.email.trim().toLowerCase(), password: f.password || undefined }); }
     catch (err) { setError(describeFetchError(err)); setBusy(false); }
   };
   return (
@@ -7389,6 +7713,10 @@ const UserModal = ({ user, minLength, onSave, onClose }) => {
           <Field label="Usuário"><input id="u-username" value={f.username} onChange={(e) => set('username', e.target.value)} required className={inputCls} autoCapitalize="none" spellCheck="false" placeholder="ex.: guarita1" /></Field>
           <Field label="Nome"><input id="u-name" value={f.name} onChange={(e) => set('name', e.target.value)} required className={inputCls} placeholder="Nome completo" /></Field>
         </div>
+        <Field label="E-mail (para recuperar a senha)">
+          <input id="u-email" type="email" inputMode="email" value={f.email} onChange={(e) => set('email', e.target.value)} className={inputCls} autoCapitalize="none" spellCheck="false" placeholder="nome@exemplo.com" />
+          <span className="block text-xs text-slate-500 mt-1">É para este endereço que vai o código do "Esqueci minha senha". Não aparece na tela de login.</span>
+        </Field>
         <fieldset>
           <legend className="block text-xs font-black text-slate-700 uppercase tracking-wider mb-2">Perfil de acesso</legend>
           <div className="grid gap-2">
@@ -7527,7 +7855,7 @@ const PwRequestsPanel = ({ backend, ask, notify, onChanged, onResolved, hint }) 
 };
 
 const USER_FILTERS = [
-  ['todos', 'Todos'], ['admin', 'Administradores'], ['operador', 'Operadores'], ['consultor', 'Consultores'], ['troca', 'Troca de senha pendente'], ['inativos', 'Inativos']
+  ['todos', 'Todos'], ['admin', 'Administradores'], ['operador', 'Operadores'], ['consultor', 'Consultores'], ['semEmail', 'Sem e-mail'], ['troca', 'Troca de senha pendente'], ['inativos', 'Inativos']
 ];
 const UsersView = ({ backend, currentUser, minLength, isLocal, ask, notify, pwHint, onPwPending }) => {
   const [users, setUsers] = useState(null);
@@ -7574,13 +7902,14 @@ const UsersView = ({ backend, currentUser, minLength, isLocal, ask, notify, pwHi
     operador: all.filter((u) => u.active && u.role === 'operador').length,
     consultor: all.filter((u) => u.active && u.role === 'consultor').length,
     troca: all.filter((u) => u.mustChange).length,
+    semEmail: all.filter((u) => u.active && !u.email).length,
     inativos: all.filter((u) => !u.active).length
   };
   const q = query.trim().toLowerCase();
   const order = { admin: 0, operador: 1, consultor: 2 };
   const shown = all
-    .filter((u) => filter === 'todos' ? true : filter === 'troca' ? u.mustChange : filter === 'inativos' ? !u.active : u.active && u.role === filter)
-    .filter((u) => !q || `${u.name} ${u.username}`.toLowerCase().includes(q))
+    .filter((u) => filter === 'todos' ? true : filter === 'semEmail' ? u.active && !u.email : filter === 'troca' ? u.mustChange : filter === 'inativos' ? !u.active : u.active && u.role === filter)
+    .filter((u) => !q || `${u.name} ${u.username} ${u.email || ''}`.toLowerCase().includes(q))
     .sort((a, b) => (b.active - a.active) || ((order[a.role] ?? 9) - (order[b.role] ?? 9)) || String(a.name).localeCompare(String(b.name), 'pt-BR'));
   const roleChip = { admin: 'bg-violet-100 text-violet-800 border-violet-200', operador: 'bg-blue-100 text-blue-800 border-blue-200', consultor: 'bg-slate-100 text-slate-700 border-slate-200' };
 
@@ -7612,7 +7941,7 @@ const UsersView = ({ backend, currentUser, minLength, isLocal, ask, notify, pwHi
           <div className="p-3 sm:p-4 border-b border-slate-200 bg-white/70 space-y-3">
             <div className="relative">
               <Icon name="search" className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input id="users-search" value={query} onChange={(e) => setQuery(e.target.value)} className={`${inputCls} pl-9`} placeholder="Buscar por nome ou usuário" aria-label="Buscar usuário" />
+              <input id="users-search" value={query} onChange={(e) => setQuery(e.target.value)} className={`${inputCls} pl-9`} placeholder="Buscar por nome, usuário ou e-mail" aria-label="Buscar usuário" />
             </div>
             <div className="flex gap-2 overflow-x-auto no-scrollbar -mx-1 px-1">
               {USER_FILTERS.map(([k, l]) => (
@@ -7636,7 +7965,7 @@ const UsersView = ({ backend, currentUser, minLength, isLocal, ask, notify, pwHi
                       <tr key={u.id} data-user={u.username} className={`hover:bg-white/70 ${u.active ? '' : 'opacity-60'}`}>
                         <td data-label="Usuário" className="px-5 py-3"><div className="flex items-center gap-3">
                           <ProfileAvatar p={u} size="w-9 h-9 text-xs" />
-                          <div><p className="font-black text-slate-800">{u.name}{u.id === currentUser.id && <span className="ml-2 text-[10px] font-black uppercase tracking-wider text-blue-600">você</span>}</p><p className="text-xs font-mono text-slate-500">{u.username}</p></div>
+                          <div><p className="font-black text-slate-800">{u.name}{u.id === currentUser.id && <span className="ml-2 text-[10px] font-black uppercase tracking-wider text-blue-600">você</span>}</p><p className="text-xs font-mono text-slate-500">{u.username}</p>{u.email ? <p className="text-xs text-slate-500 truncate max-w-[16rem]">{u.email}</p> : <p className="text-xs font-bold text-amber-600">sem e-mail</p>}</div>
                         </div></td>
                         <td data-label="Perfil" className="px-5 py-3"><span className={`text-[11px] font-black uppercase tracking-wider px-2.5 py-1 rounded-full border ${roleChip[u.role]}`}>{ROLE_LABEL[u.role]}</span></td>
                         <td data-label="Situação" className="px-5 py-3 text-xs font-bold">{u.active ? <span className="text-emerald-700">Ativo</span> : <span className="text-slate-400">Inativo</span>}{u.mustChange && <span className="block text-amber-600 font-bold">Troca de senha pendente</span>}</td>
@@ -8029,6 +8358,7 @@ const AlertsPanel = ({ alerts, onClose, onAction, canOperate }) => {
                     {a.spotId && <button onClick={() => onAction('locate', a)} className="text-[11px] font-black px-2.5 py-1 rounded-lg bg-slate-50 text-slate-700 border border-slate-200 hover:bg-slate-100">Ver no mapa</button>}
                     {a.kind === 'autorizacao' && canOperate && <button onClick={() => onAction('report', a)} className="text-[11px] font-black px-2.5 py-1 rounded-lg bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100">Registrar ocorrência</button>}
                     {a.incidentId && <button onClick={() => onAction('incident', a)} className="text-[11px] font-black px-2.5 py-1 rounded-lg bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-100">Abrir ocorrência</button>}
+                    {a.kind === 'email' && <button onClick={() => onAction('email', a)} className="text-[11px] font-black px-2.5 py-1 rounded-lg bg-blue-600 text-white hover:bg-blue-700">Cadastrar e-mail</button>}
                     {a.kind === 'senha' && <button onClick={() => onAction('senha', a)} className="text-[11px] font-black px-2.5 py-1 rounded-lg bg-amber-500 text-white hover:bg-amber-600">Atender pedidos</button>}
                     {a.authId && <button onClick={() => onAction('auth', a)} className="text-[11px] font-black px-2.5 py-1 rounded-lg bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-100">Ver autorizados</button>}
                   </div>
@@ -9409,14 +9739,17 @@ const IncidentsView = ({ incidents, spots, canOperate, canDelete, onSave, onDele
 /* =============================================================================
  *  ACESSO: planilha (servidor) ou modo local (este navegador)
  * ========================================================================== */
-const publicUser = (u) => ({ id: u.id, username: u.username, name: u.name, role: u.role, active: u.active !== false, mustChange: !!u.mustChange, lastLogin: u.lastLogin || null, createdAt: u.createdAt || null });
+const publicUser = (u) => ({ id: u.id, username: u.username, name: u.name, email: u.email || '', role: u.role, active: u.active !== false, mustChange: !!u.mustChange, lastLogin: u.lastLogin || null, createdAt: u.createdAt || null });
 
 const remoteBackend = (url, getToken) => ({
   isLocal: false,
   login: (username, password) => cloudApi.call(url, 'login', { username, password }),
   me: () => cloudApi.call(url, 'me', {}, getToken()),
   logout: () => cloudApi.call(url, 'logout', {}, getToken()).catch(() => null),
-  changePassword: (current, next) => cloudApi.call(url, 'changePassword', { current, next }, getToken()).then((r) => r.user),
+  changePassword: (current, next, email) => cloudApi.call(url, 'changePassword', { current, next, email }, getToken()).then((r) => r.user),
+  saveMyEmail: (email) => cloudApi.call(url, 'me.email', { email }, getToken()).then((r) => r.user),
+  requestCode: (username, message) => cloudApi.call(url, 'senha.codigo', { username, message, device: window.innerWidth <= 1024 ? 'celular' : 'computador' }),
+  resetWithCode: (username, codigo, password) => cloudApi.call(url, 'senha.redefinir', { username, codigo, password }),
   listUsers: () => cloudApi.call(url, 'users.list', {}, getToken()).then((r) => r.users),
   saveUser: (u) => cloudApi.call(url, 'users.save', { user: { id: u.id, username: u.username, name: u.name, role: u.role, active: u.active, mustChange: u.mustChange, password: u.password } }, getToken()).then((r) => r.user),
   deleteUser: (id) => cloudApi.call(url, 'users.delete', { id }, getToken()),
@@ -9431,6 +9764,7 @@ const remoteBackend = (url, getToken) => ({
 
 /* Senha padrão (a mesma do Code.gs) e pedidos de senha do modo local. */
 const SENHA_PADRAO = '123456789';
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const LS_PW_LOCAL = 'gabpark_local_pedidos_senha';
 
 const localBackend = (getUserId) => {
@@ -9465,11 +9799,20 @@ const localBackend = (getUserId) => {
       return { user: publicUser(u), config: cfg() };
     },
     async logout() { return null; },
-    async changePassword(current, next) {
+    async saveMyEmail(email) {
+      const e = String(email || '').trim().toLowerCase();
+      check(!e || EMAIL_RE.test(e), 'E-mail inválido: confira o endereço.');
+      const list = read();
+      const u = list.find((x) => x.id === getUserId());
+      u.email = e; write(list);
+      return publicUser(u);
+    },
+    async changePassword(current, next, email) {
       const list = read();
       const u = list.find((x) => x.id === getUserId());
       check(u && (await hashPassword(String(current), u.salt)) === u.hash, 'A senha atual está incorreta.');
       check(String(next).length >= minLen(), `A senha precisa ter pelo menos ${minLen()} caracteres.`);
+      if (email !== undefined && email !== null) { const e = String(email).trim().toLowerCase(); check(!e || EMAIL_RE.test(e), 'E-mail inválido: confira o endereço.'); u.email = e; }
       u.salt = newSalt(); u.hash = await hashPassword(String(next), u.salt); u.mustChange = false;
       write(list);
       return publicUser(u);
@@ -9488,7 +9831,7 @@ const localBackend = (getUserId) => {
         check(!(existing.role === 'admin' && existing.active && (data.role !== 'admin' || data.active === false) && admins <= 1), 'É preciso manter pelo menos um administrador ativo.');
       } else check(data.password, 'Defina uma senha para o novo usuário.');
       const u = existing || { id: uid('u'), createdAt: new Date().toISOString(), lastLogin: null };
-      Object.assign(u, { username: uname, name: String(data.name || uname).trim(), role: data.role, active: data.active !== false, mustChange: !!data.mustChange });
+      Object.assign(u, { username: uname, name: String(data.name || uname).trim(), email: String(data.email || '').trim().toLowerCase(), role: data.role, active: data.active !== false, mustChange: !!data.mustChange });
       if (data.password) {
         check(String(data.password).length >= minLen(), `A senha precisa ter pelo menos ${minLen()} caracteres.`);
         u.salt = newSalt(); u.hash = await hashPassword(String(data.password), u.salt);
@@ -9677,7 +10020,7 @@ const Root = () => {
 
   if (!session) {
     return shell(
-      <LoginScreen backend={backend} cloudUrl={cloudUrl} orgao={config['sistema.orgao']} notice={notice} notify={notify}
+      <LoginScreen backend={backend} minLength={config['seguranca.senhaMinima'] || 6} cloudUrl={cloudUrl} orgao={config['sistema.orgao']} notice={notice} notify={notify}
         localNeedsSetup={!cloudUrl && backend.needsSetup && backend.needsSetup()}
         localProfiles={cloudUrl ? null : loadJSON(LS.users, []).filter((u) => u.active !== false).map((u) => ({ username: u.username, name: u.name, role: u.role }))}
         onLogin={async (u, p) => startSession(await backend.login(u, p))}
@@ -9691,8 +10034,8 @@ const Root = () => {
       <div className="h-full login-brand flex items-start justify-center pt-10">
         <GabLogo size={56} dark subtitle={config['sistema.orgao']} />
         <ChangePasswordModal forced user={session.user} minLength={config['seguranca.senhaMinima']} onLogout={() => logout()}
-          onSubmit={async (cur, next) => {
-            const user = await backend.changePassword(cur, next);
+          onSubmit={async (cur, next, email) => {
+            const user = await backend.changePassword(cur, next, email);
             const s = { ...session, user }; saveJSON(LS.session, s); setSession(s);
             notify('Senha definida. Bem-vindo ao GABPark.', 'success');
           }} />
@@ -10539,9 +10882,10 @@ const App = ({ user, token, cloudUrl, config, backend, notify, onConfig, onUser,
   const alertNow = useNow(30000);
   const alerts = useMemo(() => {
     const list = computeAlerts(data, config, alertNow);
+    if (cloudUrl && user && !user.email) list.push({ id: 'meu-email', level: 'baixa', kind: 'email', title: 'Cadastre seu e-mail', detail: 'Com ele você mesmo cria uma senha nova se esquecer a atual.' });
     if (canManage && pwPending > 0) list.unshift({ id: 'senha-pedidos', level: 'alta', kind: 'senha', title: pwPending === 1 ? 'Pedido de nova senha' : 'Pedidos de nova senha', detail: `${pwPending} ${pwPending === 1 ? 'pessoa aguardando' : 'pessoas aguardando'} redefinição de senha` });
     return list;
-  }, [data, config, alertNow, canManage, pwPending]);
+  }, [data, config, alertNow, canManage, pwPending, cloudUrl, user]);
   const highAlerts = alerts.filter((a) => a.level === 'alta').length;
   const openIncidents = data.incidents.filter((o) => o.status !== 'RESOLVIDA').length;
   const onAlertAction = (kind, a) => {
@@ -10553,6 +10897,7 @@ const App = ({ user, token, cloudUrl, config, backend, notify, onConfig, onUser,
     if (kind === 'incident') { setOpenIncidentId(a.incidentId); go('incidents'); }
     if (kind === 'auth') go('authorized');
     if (kind === 'senha') go('users');
+    if (kind === 'email') { setAlertsOpen(false); setPwOpen(true); }
   };
   const BellBtn = ({ dark }) => (
     <button id="alerts-btn" onClick={() => setAlertsOpen(true)} title="Central de alertas" aria-label={`Central de alertas: ${alerts.length}`}
@@ -10714,7 +11059,8 @@ const App = ({ user, token, cloudUrl, config, backend, notify, onConfig, onUser,
       )}
       {pwOpen && (
         <ChangePasswordModal user={user} minLength={config['seguranca.senhaMinima']} onClose={() => setPwOpen(false)}
-          onSubmit={async (cur, next) => { const u = await backend.changePassword(cur, next); onUser(u); setPwOpen(false); notify('Senha alterada.', 'success'); }} />
+          onSubmit={async (cur, next) => { const u = await backend.changePassword(cur, next); onUser(u); setPwOpen(false); notify('Senha alterada.', 'success'); }}
+          onSaveEmail={backend.saveMyEmail ? async (email) => { const u = await backend.saveMyEmail(email); onUser(u); } : null} />
       )}
       {connOpen && (
         <ConnectionModal url={cloudUrl} notify={notify} onClose={() => setConnOpen(false)}
