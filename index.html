@@ -3259,6 +3259,66 @@ const ParkingScene = (() => {
         hit = [2.2, 3.2, 1];
         break;
       }
+      case 'spotNumber': {
+        // número da vaga em 3D: placa em pé, pintura no chão ou batente com número.
+        // Lido por quem está em +z local (quem chega pelo corredor).
+        const text = String(item.text == null ? '1' : item.text).slice(0, 6) || '1';
+        const bg = item.color || '#1d4ed8';
+        const style = item.style || 'placa';
+        const size = Math.max(0.5, Math.min(2.5, Number(item.size) || 1));
+        const ink = (() => { const h = bg.replace('#', ''); const n = parseInt(h.length === 3 ? h.split('').map((x) => x + x).join('') : h, 16); const l = (0.299 * ((n >> 16) & 255) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255)); return l > 165 ? '#0f172a' : '#ffffff'; })();
+        const fit = (c, W, H, pad, weight) => {
+          let fs = H * 0.78;
+          c.font = `${weight} ${fs}px Inter, system-ui, sans-serif`;
+          const w = c.measureText(text).width;
+          if (w > W - pad * 2) { fs = fs * (W - pad * 2) / w; c.font = `${weight} ${fs}px Inter, system-ui, sans-serif`; }
+          c.textAlign = 'center'; c.textBaseline = 'middle';
+          c.fillText(text, W / 2, H / 2 + fs * 0.04);
+        };
+        if (style === 'chao') {
+          // pintura no piso: número grande sobre um retângulo da cor escolhida
+          const tex = canvasTexture(256, 160, (c, W, H) => {
+            c.clearRect(0, 0, W, H);
+            if (item.color !== 'transparent') { c.fillStyle = bg; c.globalAlpha = 0.92; c.fillRect(6, 6, W - 12, H - 12); c.globalAlpha = 1; }
+            c.fillStyle = item.color === 'transparent' ? '#f8fafc' : ink; fit(c, W, H, 18, 900);
+          });
+          const mat = new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false });
+          const plane = new THREE.Mesh(new THREE.PlaneGeometry(1.6, 1.0), mat);
+          // como a pintura da vaga: fica legível pela vista padrão do mapa, mesmo em vagas viradas
+          plane.rotation.set(-Math.PI / 2, 0, Math.cos(item.rotation || 0) < 0 ? Math.PI : 0); plane.position.y = 0.045; plane.renderOrder = 3;
+          inner.add(plane);
+          hit = [1.6, 0.12, 1.0];
+        } else if (style === 'batente') {
+          // batente de concreto (para-rodas) com o número pintado na face da frente
+          const face = new THREE.MeshLambertMaterial({ map: canvasTexture(360, 64, (c, W, H) => {
+            c.fillStyle = bg; c.fillRect(0, 0, W, H);
+            c.fillStyle = ink; fit(c, W, H, 20, 900);
+          }) });
+          const top = new THREE.MeshLambertMaterial({ color: bg });
+          const stop = new THREE.Mesh(new THREE.BoxGeometry(1.8, 0.16, 0.32), [m.pole, m.pole, top, m.pole, face, face]);
+          stop.position.y = 0.08; stop.castShadow = true; stop.receiveShadow = true;
+          inner.add(stop);
+          hit = [1.9, 0.3, 0.45];
+        } else {
+          // placa em pé, numerada dos dois lados
+          const faceTex = canvasTexture(192, 192, (c, W, H) => {
+            c.fillStyle = bg; c.fillRect(0, 0, W, H);
+            c.strokeStyle = ink; c.globalAlpha = 0.85; c.lineWidth = 8; c.strokeRect(10, 10, W - 20, H - 20); c.globalAlpha = 1;
+            c.fillStyle = ink; fit(c, W, H, 26, 900);
+          });
+          const face = new THREE.MeshLambertMaterial({ map: faceTex });
+          const board = new THREE.Mesh(new THREE.BoxGeometry(0.75, 0.75, 0.05), [m.pole, m.pole, m.pole, m.pole, face, face]);
+          board.position.y = 1.55; board.castShadow = true;
+          const post = new THREE.Mesh(cachedGeo('numPost', () => new THREE.CylinderGeometry(0.04, 0.04, 1.2, 8)), m.pole);
+          post.position.y = 0.6; post.castShadow = true;
+          const foot = new THREE.Mesh(cachedGeo('numFoot', () => new THREE.CylinderGeometry(0.14, 0.17, 0.06, 10)), m.pole);
+          foot.position.y = 0.03;
+          inner.add(post, foot, board);
+          hit = [0.9, 2.0, 0.5];
+        }
+        inner.scale.setScalar(size);
+        break;
+      }
       case 'tree':
         hit = buildTree(item, inner, m);
         hit = [hit[0] / (inner.scale.x || 1), hit[1] / (inner.scale.x || 1), hit[2] / (inner.scale.x || 1)];
@@ -3440,6 +3500,8 @@ const ParkingScene = (() => {
 
   /* ---------- sobreposição: retângulos girados no chão (teste por eixos separadores) ---------- */
   const GROUND_KINDS = { lot: 1, street: 1, streetCurve: 1, sidewalk: 1, grass: 1, plaza: 1, crosswalk: 1, construction: 1 };
+  /** Itens feitos para ficar junto das vagas: não entram na checagem de sobreposição. */
+  const NO_OVERLAP = { spotNumber: 1 };
   const obbOverlap = (a, b) => {
     const axes = [a.r, a.r + Math.PI / 2, b.r, b.r + Math.PI / 2];
     const dx = b.x - a.x, dz = b.z - a.z;
@@ -4020,7 +4082,7 @@ const ParkingScene = (() => {
         return { x: p.x, z: p.z, r: p.r != null ? p.r : e.group.rotation.y, hx: SPOT_FOOT[0], hz: SPOT_FOOT[1] };
       }
       const e = this.envEntries.get(sel.id);
-      if (!e || GROUND_KINDS[e.kind] || !e.group.userData.foot) return null;
+      if (!e || GROUND_KINDS[e.kind] || NO_OVERLAP[e.kind] || !e.group.userData.foot) return null;
       const p = pos || { x: e.group.position.x, z: e.group.position.z, r: e.group.rotation.y };
       return { x: p.x, z: p.z, r: p.r != null ? p.r : e.group.rotation.y, hx: e.group.userData.foot[0], hz: e.group.userData.foot[1] };
     }
@@ -4039,7 +4101,7 @@ const ParkingScene = (() => {
         if (f && feet.some((a) => Math.hypot(a.x - f.x, a.z - f.z) < 60 && obbOverlap(a, f))) out.push({ ...sel, label });
       };
       this.spotEntries.forEach((e, id) => test({ kind: 'spot', id }, `vaga ${e.spot.number}`));
-      this.envEntries.forEach((e, id) => { if (!GROUND_KINDS[e.kind]) test({ kind: 'env', envKind: e.kind, id }, e.kind); });
+      this.envEntries.forEach((e, id) => { if (!GROUND_KINDS[e.kind] && !NO_OVERLAP[e.kind]) test({ kind: 'env', envKind: e.kind, id }, e.kind); });
       return out;
     }
     _dragHits(g) {
@@ -4743,7 +4805,7 @@ const ENV_KINDS = {
   building: 'Prédio', lot: 'Pátio (asfalto)', street: 'Rua reta', streetCurve: 'Esquina', crosswalk: 'Faixa de pedestres',
   sidewalk: 'Calçada', grass: 'Gramado', plaza: 'Praça', wall: 'Muro', streetlight: 'Poste de luz', sign: 'Placa',
   tree: 'Árvore', bush: 'Arbusto', bench: 'Banco', booth: 'Guarita', decorativeVehicle: 'Veículo decorativo',
-  construction: 'Área em obras'
+  construction: 'Área em obras', spotNumber: 'Número de vaga'
 };
 const ENV_KEYS = Object.keys(ENV_KINDS).map((k) => k + 's');
 const OCCUPANT_FIELDS = ['occupant', 'role', 'department', 'registration', 'vehiclePlate', 'vehicleType', 'vehicleColor', 'vehicleInfo',
@@ -4790,6 +4852,7 @@ const LOCK_GROUPS = {
   'Prédios e muros': ['building', 'booth', 'wall'],
   'Vegetação': ['tree', 'bush'],
   'Mobiliário urbano': ['streetlight', 'sign', 'bench'],
+  'Números das vagas': ['spotNumber'],
   'Veículos decorativos': ['decorativeVehicle'],
   'Áreas em obras': ['construction']
 };
@@ -5381,7 +5444,7 @@ const SCENERY_PRESETS = {
     treeEvery: 10, lightEvery: 26, parked: 0, crosswalks: false, scatter: 15, bushes: 7, benches: 0.5, buildingChance: 0.35, levels: 1
   }
 };
-const SCENERY_KEEP = ['construction', 'lot', 'booth', 'sign', 'wall'];
+const SCENERY_KEEP = ['construction', 'lot', 'booth', 'sign', 'wall', 'spotNumber'];
 const BUILDING_TINTS = ['#ffffff', '#f4ede3', '#e9eef4', '#f5e6d8', '#eaf0e6', '#f0f0f0'];
 const CAR_COLORS = ['#f8fafc', '#1e293b', '#94a3b8', '#b91c1c', '#1d4ed8', '#0f766e', '#a16207', '#52525b', '#e2e8f0', '#0f172a'];
 
@@ -6209,6 +6272,99 @@ const Map3DView = (props) => {
   return <Map3DInner key={quality} {...props} quality={quality} qualityPref={pref} onQualityPref={choose} onSlow={onSlow} />;
 };
 
+/* =============================================================================
+ *  NÚMEROS 3D DAS VAGAS (construtor do mapa)
+ * ========================================================================== */
+const NUM_STYLES = [['placa', 'Placa em pé'], ['chao', 'Pintado no chão'], ['batente', 'Batente']];
+const NUM_COLORS = ['#1d4ed8', '#0f172a', '#15803d', '#b91c1c', '#facc15', '#f8fafc'];
+const NUM_OPTS_KEY = 'gabpark_numeros_opcoes';
+const loadNumOpts = () => { try { return { style: 'placa', side: 'frente', color: '#1d4ed8', size: 1, ...JSON.parse(localStorage.getItem(NUM_OPTS_KEY) || '{}') }; } catch (e) { return { style: 'placa', side: 'frente', color: '#1d4ed8', size: 1 }; } };
+
+const NumStylePicker = ({ value, onChange }) => (
+  <div className="grid grid-cols-3 gap-1.5" role="radiogroup" aria-label="Estilo do número">
+    {NUM_STYLES.map(([k, l]) => (
+      <button key={k} type="button" role="radio" aria-checked={value === k} onClick={() => onChange(k)}
+        className={`px-2 py-1.5 rounded-lg text-[11px] font-black border ${value === k ? 'bg-amber-500 border-amber-400 text-white' : 'bg-slate-900 border-slate-600 text-slate-300 hover:text-white'}`}>{l}</button>
+    ))}
+  </div>
+);
+const NumColorPicker = ({ value, onChange }) => (
+  <div className="flex items-center gap-1.5 flex-wrap">
+    {NUM_COLORS.map((c) => (
+      <button key={c} type="button" aria-label={`Cor ${c}`} aria-pressed={value === c} onClick={() => onChange(c)}
+        className={`w-7 h-7 rounded-lg border-2 ${value === c ? 'border-amber-400 scale-110' : 'border-slate-600'}`} style={{ background: c }} />
+    ))}
+    <input type="color" aria-label="Outra cor" value={value} onChange={(e) => onChange(e.target.value)} className="w-9 h-8 rounded-lg bg-transparent" />
+  </div>
+);
+
+/** Ferramenta para colocar números em uma ou várias vagas. */
+const SpotNumberTool = ({ spots, onPlace, compact }) => {
+  const [o, setO] = useState(loadNumOpts);
+  const single = spots.length === 1;
+  const [mode, setMode] = useState('proprio');          // proprio | escolher
+  const [num, setNum] = useState(single ? String(spots[0].number) : '');
+  useEffect(() => { if (single) setNum(String(spots[0].number)); }, [single && spots[0].id]);
+  const upd = (patch) => { const n = { ...o, ...patch }; setO(n); try { localStorage.setItem(NUM_OPTS_KEY, JSON.stringify({ style: n.style, side: n.side, color: n.color, size: n.size })); } catch (e) { /* ok */ } };
+  const place = () => {
+    if (single) return onPlace({ ...o, start: null, text: String(num).trim() || String(spots[0].number) });
+    onPlace({ ...o, start: mode === 'escolher' && String(num).trim() !== '' ? Number(num) : null });
+  };
+  const sorted = spots.slice().sort((a, b) => (Number(a.number) || 0) - (Number(b.number) || 0));
+  const preview = single ? (String(num).trim() || spots[0].number)
+    : mode === 'escolher' && String(num).trim() !== '' && !isNaN(Number(num)) ? `${Number(num)} a ${Number(num) + spots.length - 1}`
+    : `${sorted[0].number} … ${sorted[sorted.length - 1].number}`;
+  const lbl = 'text-slate-300 text-[11px] font-bold uppercase tracking-wider block mb-1.5';
+  return (
+    <div id="num-tool" className={`bg-slate-800/80 p-3 rounded-xl border border-amber-500/40 space-y-3 ${compact ? '' : 'md:col-span-3'}`}>
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-amber-300 text-xs font-black uppercase tracking-wider">{single ? 'Número 3D desta vaga' : `Números 3D em ${spots.length} vagas`}</span>
+        <span className="text-[11px] font-bold text-slate-400 tabular-nums">{preview}</span>
+      </div>
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div>
+          <span className={lbl}>Número</span>
+          {single ? (
+            <input id="num-text" value={num} maxLength={6} onChange={(e) => setNum(e.target.value.toUpperCase())} onKeyDown={(e) => { if (e.key === 'Enter') place(); }}
+              className="w-full bg-slate-900 text-white border border-slate-600 rounded-lg p-2 text-lg font-black text-center tracking-wider" aria-label="Número a colocar" />
+          ) : (
+            <div className="space-y-1.5">
+              <label className="flex items-center gap-2 text-xs font-bold text-slate-200 cursor-pointer"><input type="radio" name="num-mode" checked={mode === 'proprio'} onChange={() => setMode('proprio')} className="accent-amber-500" />O número de cada vaga</label>
+              <label className="flex items-center gap-2 text-xs font-bold text-slate-200 cursor-pointer"><input type="radio" name="num-mode" checked={mode === 'escolher'} onChange={() => setMode('escolher')} className="accent-amber-500" />Começar em
+                <input id="num-start" type="number" inputMode="numeric" value={num} onChange={(e) => { setNum(e.target.value); setMode('escolher'); }} className="w-20 bg-slate-900 text-white border border-slate-600 rounded-lg px-2 py-1 text-sm font-black" aria-label="Primeiro número" /></label>
+              <p className="text-[10px] text-slate-400">Em ordem crescente do número atual das vagas.</p>
+            </div>
+          )}
+        </div>
+        <div>
+          <span className={lbl}>Estilo</span>
+          <NumStylePicker value={o.style} onChange={(v) => upd({ style: v })} />
+          {o.style !== 'batente' && (
+            <div className="grid grid-cols-2 gap-1.5 mt-1.5" role="radiogroup" aria-label="Posição">
+              {[['frente', 'Na frente (entrada)'], ['fundo', 'No fundo']].map(([k, l]) => (
+                <button key={k} type="button" role="radio" aria-checked={o.side === k} onClick={() => upd({ side: k })}
+                  className={`px-2 py-1 rounded-lg text-[11px] font-bold border ${o.side === k ? 'border-amber-400 text-amber-200 bg-amber-500/10' : 'border-slate-600 text-slate-400 hover:text-white'}`}>{l}</button>
+              ))}
+            </div>
+          )}
+        </div>
+        <div>
+          <span className={lbl}>Cor</span>
+          <NumColorPicker value={o.color} onChange={(v) => upd({ color: v })} />
+        </div>
+        <div>
+          <span className={lbl}>Tamanho: {Math.round(o.size * 100)}%</span>
+          <input type="range" min="0.6" max="2" step="0.1" value={o.size} onChange={(e) => upd({ size: Number(e.target.value) })} className="w-full accent-amber-500" aria-label="Tamanho do número" />
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center gap-2 justify-between">
+        <span className="text-[10px] text-slate-400">Se a vaga já tiver um número colocado, ele é trocado pelo novo.</span>
+        <button id="num-place" type="button" onClick={place} className="bg-amber-500 hover:bg-amber-400 text-white rounded-lg px-4 py-2 text-xs font-black">{single ? 'Colocar número' : `Colocar ${spots.length} números`}</button>
+      </div>
+    </div>
+  );
+};
+
 const Map3DInner = ({ spots, environment, isAnonymized, flyRequest, actions, notify, canOperate, canLayout, config, sceneryUndo, quality, qualityPref, onQualityPref, onSlow, onSaveConfig }) => {
   const mountRef = useRef(null);
   const engineRef = useRef(null);
@@ -6580,6 +6736,7 @@ const Map3DInner = ({ spots, environment, isAnonymized, flyRequest, actions, not
                     {Object.entries(SPOT_TYPES).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
                   </select>
                 </div>
+                <SpotNumberTool spots={multiSpots} onPlace={(o) => actions.placeSpotNumbers(multi, o)} />
               </div>
             </div>
           ) : selItem ? (
@@ -6630,6 +6787,42 @@ const Map3DInner = ({ spots, environment, isAnonymized, flyRequest, actions, not
                     <select id="b-sec" value={selItem.item.section} onChange={(e) => actions.setSpotField(selItem.item.id, 'section', e.target.value)} className="w-full bg-slate-900 text-white border border-slate-600 rounded-lg p-2 text-sm font-bold">
                       {sectionsInUse(spots).map((s) => <option key={s} value={s}>{s}</option>)}
                     </select>
+                  </div>
+                )}
+                {selItem.kind === 'spot' && <SpotNumberTool spots={[selItem.item]} onPlace={(o) => actions.placeSpotNumbers([selItem.item.id], o)} />}
+                {selItem.kind === 'spotNumber' && (
+                  <div id="num-item-panel" className="bg-slate-800/80 p-3 rounded-xl border border-slate-700 md:col-span-3 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label htmlFor="ni-text" className="text-slate-300 text-[11px] font-bold uppercase tracking-wider block mb-1.5">Número</label>
+                      <div className="flex gap-2">
+                        <input id="ni-text" maxLength={6} defaultValue={selItem.item.text || ''} key={selItem.item.id + (selItem.item.text || '')}
+                          onBlur={(e) => { const v = e.target.value.trim().toUpperCase(); if (v && v !== selItem.item.text) actions.setItemProp(selected, 'text', v); }}
+                          onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur(); }}
+                          className="flex-1 min-w-0 bg-slate-900 text-white border border-slate-600 rounded-lg p-2 text-lg font-black text-center tracking-wider" />
+                        {[-1, 1].map((d) => (
+                          <button key={d} type="button" aria-label={d < 0 ? 'Diminuir número' : 'Aumentar número'} disabled={isNaN(Number(selItem.item.text))}
+                            onClick={() => actions.setItemProp(selected, 'text', String(Number(selItem.item.text) + d))}
+                            className="w-10 bg-slate-700 hover:bg-slate-600 disabled:opacity-40 text-white rounded-lg font-black">{d < 0 ? '−' : '+'}</button>
+                        ))}
+                      </div>
+                      <button type="button" onClick={() => {
+                        const it = selItem.item;
+                        const near = spots.reduce((b, sp) => { const d = Math.hypot(sp.x - it.x, sp.z - it.z); return !b || d < b.d ? { sp, d } : b; }, null);
+                        if (near) { actions.setItemProp(selected, 'text', String(near.sp.number)); notify(`Número da vaga ${near.sp.number} aplicado.`, 'info'); }
+                      }} className="mt-2 text-[11px] font-black text-amber-300 hover:text-amber-200">Usar o número da vaga mais próxima</button>
+                    </div>
+                    <div>
+                      <span className="text-slate-300 text-[11px] font-bold uppercase tracking-wider block mb-1.5">Estilo</span>
+                      <NumStylePicker value={selItem.item.style || 'placa'} onChange={(v) => actions.setItemProp(selected, 'style', v)} />
+                    </div>
+                    <div>
+                      <span className="text-slate-300 text-[11px] font-bold uppercase tracking-wider block mb-1.5">Cor</span>
+                      <NumColorPicker value={selItem.item.color || '#1d4ed8'} onChange={(v) => actions.setItemProp(selected, 'color', v)} />
+                    </div>
+                    <div>
+                      <span className="text-slate-300 text-[11px] font-bold uppercase tracking-wider block mb-1.5">Tamanho: {Math.round((selItem.item.size || 1) * 100)}%</span>
+                      <input type="range" min="0.6" max="2" step="0.1" value={selItem.item.size || 1} onChange={(e) => actions.setItemProp(selected, 'size', Number(e.target.value))} className="w-full accent-amber-500" aria-label="Tamanho" />
+                    </div>
                   </div>
                 )}
                 {selItem.kind === 'construction' && (
@@ -6711,7 +6904,7 @@ const Map3DInner = ({ spots, environment, isAnonymized, flyRequest, actions, not
                         </button>
                       ))}
                     </div>
-                    <p className="text-[11px] text-slate-400 mt-2">Pisos (pátio, ruas, calçadas, gramados, praças e faixas) podem ficar uns sobre os outros. A checagem vale para vagas, prédios, muros, guarita, árvores, postes, placas, bancos e veículos.</p>
+                    <p className="text-[11px] text-slate-400 mt-2">Pisos (pátio, ruas, calçadas, gramados, praças e faixas) e números de vaga podem ficar sobre outros itens. A checagem vale para vagas, prédios, muros, guarita, árvores, postes, placas, bancos e veículos.</p>
                   </div>
                   <div className="border-t border-slate-700 pt-3">
                     <p className="text-xs font-black uppercase tracking-wider text-slate-300 mb-2">Travar edição por tipo</p>
@@ -6744,6 +6937,11 @@ const Map3DInner = ({ spots, environment, isAnonymized, flyRequest, actions, not
                   <span className="text-slate-300 font-black uppercase tracking-wider text-[10px] mr-1">Obras</span>
                   <button id="zone-toggle" onClick={() => setZoneDraw(!zoneDraw)} aria-pressed={zoneDraw} className={`px-3 py-1.5 rounded-lg font-black flex items-center gap-1.5 ${zoneDraw ? 'bg-amber-500 text-white' : 'bg-slate-700 text-white hover:bg-slate-600'}`}><Icon name="warn" className="w-3.5 h-3.5" />{zoneDraw ? 'Arraste no chão…' : 'Marcar área em obras'}</button>
                   {(environment.constructions || []).length > 0 && <span className="text-amber-300 font-bold">{environment.constructions.length} área(s) em obras · {spots.filter((sp) => sp.inWorks).length} vaga(s) indisponíveis</span>}
+                </div>
+                <div id="num-row" className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-700 text-xs">
+                  <span className="text-slate-300 font-black uppercase tracking-wider text-[10px] mr-1">Números</span>
+                  <button id="num-all" onClick={() => actions.placeSpotNumbers(spots.map((sp) => sp.id), { ...loadNumOpts(), start: null })} className="px-3 py-1.5 rounded-lg font-black bg-slate-700 text-white hover:bg-slate-600">Colocar o número em todas as vagas</button>
+                  <span className="text-slate-400">{(environment.spotNumbers || []).length ? `${environment.spotNumbers.length} número(s) no mapa · ` : ''}Para escolher os números, selecione uma vaga ou várias (marcar várias).</span>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-700 text-xs">
                   <span className="text-slate-300 font-black uppercase tracking-wider text-[10px] mr-1">Várias vagas</span>
@@ -10727,6 +10925,13 @@ const App = ({ user, token, cloudUrl, config, backend, notify, onConfig, onUser,
         item.color = ['#f8fafc', '#1e293b', '#94a3b8', '#b91c1c', '#1d4ed8', '#047857', '#a16207'][Math.floor(Math.random() * 7)];
       }
       if (kind === 'sign') item.text = 'RESERVADO';
+      if (kind === 'spotNumber') {
+        // começa com o número da vaga mais próxima (ou "1"), virado para o mesmo lado dela
+        const near = dataRef.current.spots.reduce((b, s) => { const d = Math.hypot(s.x - pos.x, s.z - pos.z); return !b || d < b.d ? { s, d } : b; }, null);
+        if (item.text == null) item.text = near && near.d < 8 ? String(near.s.number) : '1';
+        if (extra == null || extra.rotation == null) item.rotation = near && near.d < 8 ? near.s.rotation || 0 : 0;
+        item.style = item.style || 'placa'; item.color = item.color || '#1d4ed8'; item.size = item.size || 1;
+      }
       const env = dataRef.current.environment;
       const key = kind + 's';
       commit({ ...dataRef.current, environment: { ...env, [key]: [...(env[key] || []), item] } },
@@ -10761,6 +10966,40 @@ const App = ({ user, token, cloudUrl, config, backend, notify, onConfig, onUser,
       const key = sel.envKind + 's';
       commit({ ...dataRef.current, environment: { ...env, [key]: (env[key] || []).filter((o) => o.id !== sel.id) } },
         [{ type: 'env.delete', key: 'env:' + sel.id, id: sel.id, desc: `${ENV_KINDS[sel.envKind]} removido(a)` }]);
+    },
+    /** Coloca números 3D na frente (ou no fundo) de várias vagas de uma vez. */
+    placeSpotNumbers: (spotIds, opts) => {
+      if (deny('layout')) return 0;
+      const o = { style: 'placa', side: 'frente', color: '#1d4ed8', size: 1, start: null, replace: true, ...(opts || {}) };
+      const spots = spotIds.map(findSpot).filter(Boolean).sort((a, b) => (Number(a.number) || 0) - (Number(b.number) || 0) || String(a.number).localeCompare(String(b.number)));
+      if (!spots.length) return 0;
+      const L = 5.4;
+      const dz = o.style === 'batente' ? -L / 2 + 0.45
+        : o.style === 'chao' ? (o.side === 'fundo' ? -L / 2 + 0.85 : L / 2 + 0.9)
+        : (o.side === 'fundo' ? -L / 2 - 0.45 : L / 2 + 0.55);
+      const env = dataRef.current.environment;
+      const ids = new Set(spots.map((sp) => sp.id));
+      const old = o.replace ? (env.spotNumbers || []).filter((n) => ids.has(n.spotId) && !n.locked) : [];
+      const oldIds = new Set(old.map((n) => n.id));
+      const startN = o.start === '' || o.start == null ? null : Number(o.start);
+      const made = spots.map((sp, i) => {
+        const r = sp.rotation || 0;
+        return {
+          id: uid('spotNumber'), spotId: sp.id,
+          x: Math.round((sp.x + dz * Math.sin(r)) * 100) / 100, z: Math.round((sp.z + dz * Math.cos(r)) * 100) / 100,
+          rotation: r, scaleX: 1, scaleZ: 1,
+          text: o.text != null && spots.length === 1 ? String(o.text).slice(0, 6) : startN == null || isNaN(startN) ? String(sp.number) : String(startN + i),
+          style: o.style, color: o.color, size: o.size
+        };
+      });
+      const list = [...(env.spotNumbers || []).filter((n) => !oldIds.has(n.id)), ...made];
+      const ops = [
+        ...old.map((n) => ({ type: 'env.delete', key: 'env:' + n.id, id: n.id, desc: 'Número de vaga substituído' })),
+        ...made.map((n) => ({ type: 'env.upsert', key: 'env:' + n.id, item: { ...n, kind: 'spotNumber' }, desc: `Número ${n.text} colocado` }))
+      ];
+      commit({ ...dataRef.current, environment: { ...env, spotNumbers: list } }, ops);
+      notify(`${made.length === 1 ? `Número ${made[0].text} colocado` : `${made.length} números colocados`}${old.length ? ` (${old.length} anterior${old.length > 1 ? 'es' : ''} substituído${old.length > 1 ? 's' : ''})` : ''}.`, 'success');
+      return made.length;
     },
     /* ---------- entorno automático ---------- */
     generateScenery: (opts) => {
